@@ -291,6 +291,8 @@ pub(crate) struct LivePeerState {
 
     // What the peer asked for and we have not started to send. A cancel takes it out.
     pub upload_requests: HashSet<ChunkInfo>,
+    /// The connection is RC4-encrypted (MSE/PE).
+    pub encrypted: bool,
 }
 
 impl LivePeerState {
@@ -314,6 +316,7 @@ impl LivePeerState {
             tx,
             connection_kind,
             upload_requests: Default::default(),
+            encrypted: false,
         }
     }
 

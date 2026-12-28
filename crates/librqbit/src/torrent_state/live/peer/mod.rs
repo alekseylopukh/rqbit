@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
+use librqbit_core::constants::CHUNK_SIZE;
 use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
 use peer_binary_protocol::{Message, Request};
@@ -294,6 +295,58 @@ impl Quota {
     }
 }
 
+/// How fast the peer sends, and so how many requests to keep with it: enough for 5 seconds. More
+/// would only delay what is asked for next.
+#[derive(Debug, Default)]
+pub(crate) struct Speed {
+    /// The first chunk of the current measurement.
+    since: Option<Instant>,
+    bytes: u64,
+    bytes_per_sec: Option<f64>,
+}
+
+impl Speed {
+    const MIN_WINDOW: usize = 4;
+    const WINDOW_SECS: f64 = 5.;
+    const MEASURE_FOR: Duration = Duration::from_secs(1);
+
+    fn on_chunk(&mut self, len: u32, now: Instant) {
+        let Some(since) = self.since else {
+            self.since = Some(now);
+            return;
+        };
+        self.bytes += len as u64;
+        let elapsed = now - since;
+        if elapsed < Self::MEASURE_FOR {
+            return;
+        }
+        let measured = self.bytes as f64 / elapsed.as_secs_f64();
+        self.bytes_per_sec = Some(
+            self.bytes_per_sec
+                .map_or(measured, |before| (before + measured) / 2.),
+        );
+        self.since = Some(now);
+        self.bytes = 0;
+    }
+
+    /// No limit until it is measured: growing from a few requests takes a fast peer with a long
+    /// delay twice as long to send its first piece.
+    fn request_window(&self) -> usize {
+        let Some(speed) = self.bytes_per_sec else {
+            return usize::MAX;
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let window = (speed * Self::WINDOW_SECS / CHUNK_SIZE as f64) as usize;
+        window.max(Self::MIN_WINDOW)
+    }
+
+    /// The time until the next chunk says nothing about the speed.
+    fn pause(&mut self) {
+        self.since = None;
+        self.bytes = 0;
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
     #[allow(dead_code)]
@@ -325,6 +378,8 @@ pub(crate) struct LivePeerState {
 
     // Since when it could have answered: the first request, or the last chunk that came.
     owes_since: Instant,
+
+    speed: Speed,
 
     request_slots_changed: Arc<Notify>,
 
@@ -360,6 +415,7 @@ impl LivePeerState {
             late_cancelled_request_tolerance: 0,
             fruitless_unchokes: 0,
             owes_since: Instant::now(),
+            speed: Default::default(),
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
@@ -378,8 +434,8 @@ impl LivePeerState {
         self.request_slots_changed.clone()
     }
 
-    pub fn requested_inflight_count(&self) -> usize {
-        self.inflight_requests.len()
+    pub fn has_request_slot(&self, max_window: usize) -> bool {
+        self.inflight_requests.len() < self.speed.request_window().min(max_window)
     }
 
     /// Has requests that it had `time` to answer.
@@ -390,6 +446,7 @@ impl LivePeerState {
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
         if self.inflight_requests.is_empty() {
             self.owes_since = Instant::now();
+            self.speed.pause();
         }
         self.inflight_requests.insert(chunk)
     }
@@ -398,6 +455,7 @@ impl LivePeerState {
         if self.inflight_requests.remove(chunk) {
             self.fruitless_unchokes = 0;
             self.owes_since = Instant::now();
+            self.speed.on_chunk(chunk.size, self.owes_since);
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }
@@ -423,6 +481,7 @@ impl LivePeerState {
             return false;
         }
         self.owes_since = Instant::now();
+        self.speed.pause();
         let mut chunks: Vec<_> = self.inflight_requests.iter().collect();
         chunks.sort_unstable_by_key(|c| (c.piece_index.get(), c.offset));
         for c in chunks {
@@ -500,4 +559,43 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer that sends `chunks_per_sec`, and what is asked for only after `rtt`.
+    fn window_after(secs: u64, chunks_per_sec: u32, rtt: Duration) -> usize {
+        let mut speed = Speed::default();
+        let start = Instant::now();
+        let mut free_at = start;
+        let mut requested = std::collections::VecDeque::from(vec![start; 128]);
+        while let Some(at) = requested.pop_front() {
+            free_at = free_at.max(at + rtt) + Duration::from_secs(1) / chunks_per_sec;
+            if free_at > start + Duration::from_secs(secs) {
+                break;
+            }
+            speed.on_chunk(CHUNK_SIZE, free_at);
+            while requested.len() < speed.request_window().min(128) {
+                requested.push_back(free_at);
+            }
+        }
+        speed.request_window()
+    }
+
+    #[test]
+    fn requests_are_for_five_seconds() {
+        let rtt = Duration::from_millis(100);
+        assert!((37..=43).contains(&window_after(10, 8, rtt)));
+        assert!(window_after(10, 1000, rtt) >= 128);
+    }
+
+    #[test]
+    fn a_long_delay_does_not_keep_the_window_small() {
+        for rtt in [300, 1000, 1500] {
+            let window = window_after(12, 1000, Duration::from_millis(rtt));
+            assert!(window >= 128, "{window} with {rtt} ms");
+        }
+    }
 }

@@ -288,6 +288,9 @@ pub(crate) struct LivePeerState {
     pub tx: PeerTx,
 
     pub connection_kind: ConnectionKind,
+
+    // What the peer asked for and we have not started to send. A cancel takes it out.
+    pub upload_requests: HashSet<ChunkInfo>,
 }
 
 impl LivePeerState {
@@ -310,6 +313,7 @@ impl LivePeerState {
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
+            upload_requests: Default::default(),
         }
     }
 

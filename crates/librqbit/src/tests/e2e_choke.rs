@@ -4,7 +4,8 @@ use std::{
 };
 
 use super::fake_peer::{
-    ClientOpts, FakePeer, Recv, SeederOpts, Wire, peer_id, run, start_client, start_seeder,
+    BLOCK, ClientOpts, FakePeer, PIECES, Recv, SeederOpts, Wire, peer_id, run, start_client,
+    start_seeder,
 };
 
 // A peer drops the requests it has when it chokes us (BEP 3), so they have to be sent again
@@ -86,6 +87,38 @@ async fn test_silent_peer_is_kept_only_if_it_owes_nothing() -> anyhow::Result<()
             stuck_closed,
             "a peer that doesn't answer requests is dropped"
         );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancelled_requests_are_not_served() -> anyhow::Result<()> {
+    run(async {
+        // Slow enough for the cancels to come before most of the blocks are sent.
+        let seed = start_seeder(SeederOpts {
+            upload_bps: Some(BLOCK),
+        })
+        .await?;
+        let mut peer =
+            FakePeer::connect(seed.addr(), seed.info_hash, &peer_id(b"-FK0001-")).await?;
+        peer.interested().await?;
+        for piece in 0..PIECES {
+            peer.request(piece, 0, BLOCK).await?;
+        }
+        for piece in 1..PIECES - 1 {
+            peer.cancel(piece, 0, BLOCK).await?;
+        }
+        let (msgs, _) = peer.collect(Duration::from_secs(6)).await;
+        let served: Vec<u32> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                Wire::Piece { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(served.last(), Some(&(PIECES - 1)));
+        assert!(served.len() < PIECES as usize, "served {served:?}");
         Ok(())
     })
     .await

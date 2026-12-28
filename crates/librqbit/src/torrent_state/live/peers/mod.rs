@@ -143,9 +143,11 @@ impl PeerStates {
     ) -> crate::Result<(PeerRx, PeerTx)> {
         let rx = self
             .with_peer_mut(h, "mark_peer_connecting", |peer| {
+                let chans = peer
+                    .idle_to_connecting(self)
+                    .ok_or(Error::BugInvalidPeerState)?;
                 peer.punching = punching;
-                peer.idle_to_connecting(self)
-                    .ok_or(Error::BugInvalidPeerState)
+                Ok::<_, Error>(chans)
             })
             .ok_or(Error::BugPeerNotFound)??;
         Ok(rx)

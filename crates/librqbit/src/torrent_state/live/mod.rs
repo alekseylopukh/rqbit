@@ -684,13 +684,19 @@ impl TorrentStateLive {
             debug!(?addr, "no free slot to punch a hole");
             return;
         };
+        // Not added when over the limit: nothing would dial it, and other sources of peers skip
+        // an address that is known already.
+        let known = self.peers.with_peer(addr, |_| ()).is_some();
+        if !known && !self.punches.lock().take(MAX_PUNCHES) {
+            return;
+        }
         self.peers.add_if_not_seen(addr);
         let idle = self
             .peers
             .with_peer_mut(addr, "punch", |p| match p.get_state() {
                 PeerState::Queued | PeerState::Dead => {
                     if p.last_punch.is_some_and(|at| at.elapsed() < PUNCH_AGAIN)
-                        || !self.punches.lock().take(MAX_PUNCHES)
+                        || known && !self.punches.lock().take(MAX_PUNCHES)
                     {
                         return false;
                     }

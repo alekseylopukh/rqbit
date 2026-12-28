@@ -248,6 +248,8 @@ impl Peer {
     }
 }
 
+const MAX_FRUITLESS_UNCHOKES: u32 = 16;
+
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
     #[allow(dead_code)]
@@ -274,6 +276,9 @@ pub(crate) struct LivePeerState {
     // canceled chunk, so a peer is not disconnected for racing our cancel messages.
     late_cancelled_request_tolerance: u32,
 
+    // Unchokes since the last chunk that made us send requests again.
+    fruitless_unchokes: u32,
+
     request_slots_changed: Arc<Notify>,
 
     // The main channel to send requests to peer.
@@ -297,6 +302,7 @@ impl LivePeerState {
             seeder: false,
             inflight_requests: Default::default(),
             late_cancelled_request_tolerance: 0,
+            fruitless_unchokes: 0,
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
@@ -321,6 +327,7 @@ impl LivePeerState {
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
         if self.inflight_requests.remove(chunk) {
+            self.fruitless_unchokes = 0;
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }
@@ -333,6 +340,32 @@ impl LivePeerState {
         } else {
             RemoveInflightRequestResult::Unexpected
         }
+    }
+
+    /// A peer forgets our requests when it chokes us (BEP 3). False for a peer that keeps
+    /// choking and unchoking without sending anything.
+    pub fn resend_inflight_requests(&mut self) -> bool {
+        if self.inflight_requests.is_empty() {
+            return true;
+        }
+        self.fruitless_unchokes += 1;
+        if self.fruitless_unchokes > MAX_FRUITLESS_UNCHOKES {
+            return false;
+        }
+        let mut chunks: Vec<_> = self.inflight_requests.iter().collect();
+        chunks.sort_unstable_by_key(|c| (c.piece_index.get(), c.offset));
+        for c in chunks {
+            let _ = self
+                .tx
+                .send(WriterRequest::Message(Message::Request(Request {
+                    index: c.piece_index.get(),
+                    begin: c.offset,
+                    length: c.size,
+                })));
+            // a peer that did keep them sends these twice
+            self.late_cancelled_request_tolerance += 1;
+        }
+        true
     }
 
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {

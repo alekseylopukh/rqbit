@@ -1076,7 +1076,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 .on_bitfield(b.clone_to_owned(None))
                 .context("on_bitfield")?,
             Message::Choke => self.on_i_am_choked(),
-            Message::Unchoke => self.on_i_am_unchoked(),
+            Message::Unchoke => self.on_i_am_unchoked()?,
             Message::Interested => self.on_peer_interested(),
             Message::Piece(piece) => self
                 .on_received_piece(piece)
@@ -1762,10 +1762,25 @@ impl PeerHandler {
         self.state.peers.mark_peer_interested(self.addr, true);
     }
 
-    fn on_i_am_unchoked(&self) {
+    fn on_i_am_unchoked(&self) -> anyhow::Result<()> {
         trace!("we are unchoked");
-        self.lock_flow_control("i_am_choked = false").i_am_choked = false;
+        let was_choked = std::mem::replace(
+            &mut self.lock_flow_control("i_am_choked = false").i_am_choked,
+            false,
+        );
+        if was_choked
+            && self
+                .state
+                .peers
+                .with_live_mut(self.addr, "resend requests", |l| {
+                    l.resend_inflight_requests()
+                })
+                == Some(false)
+        {
+            anyhow::bail!("peer chokes and unchokes us without sending anything");
+        }
         self.notify_request_slots_changed();
+        Ok(())
     }
 
     async fn on_received_piece(&self, piece: Piece<ByteBuf<'_>>) -> anyhow::Result<()> {

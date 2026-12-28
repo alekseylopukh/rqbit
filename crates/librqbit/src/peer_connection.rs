@@ -55,6 +55,10 @@ pub trait PeerConnectionHandler {
     fn client_name_and_version(&self) -> &str {
         crate::client_name_and_version()
     }
+    /// Whether to keep a peer that has sent nothing for `silence`.
+    fn may_be_silent(&self, _silence: Duration, _read_timeout: Duration) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -477,7 +481,11 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
         let reader = async move {
             loop {
-                let message = read_buf.read_message(&mut read, rwtimeout).await?;
+                let message = read_buf
+                    .read_message(&mut read, rwtimeout, |silence| {
+                        self.handler.may_be_silent(silence, rwtimeout)
+                    })
+                    .await?;
                 trace!("received: {:?}", &message);
 
                 tokio::task::yield_now().await;

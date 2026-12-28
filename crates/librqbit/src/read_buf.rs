@@ -152,11 +152,16 @@ impl ReadBuf {
     }
 
     /// Read a message into the buffer, try to deserialize it and call the callback on it.
+    ///
+    /// Every `timeout` without data, `may_be_silent` is asked with the length of the silence
+    /// whether to wait further.
     pub async fn read_message(
         &mut self,
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
+        may_be_silent: impl Fn(Duration) -> bool,
     ) -> Result<Message<'_>> {
+        let mut silence = Duration::ZERO;
         loop {
             let err = {
                 // A workaround for borrow-checker not understanding early returns.
@@ -192,13 +197,21 @@ impl ReadBuf {
                                 need_additional_bytes: need_additional_bytes as u16,
                             });
                         }
-                        let size = with_timeout(
+                        let read = with_timeout(
                             "reading",
                             timeout,
                             conn.read_vectored(&mut self.unfilled_ioslices())
                                 .map_err(Error::Write),
                         )
-                        .await?;
+                        .await;
+                        let size = match read {
+                            Err(Error::Timeout(_)) if may_be_silent(silence + timeout) => {
+                                silence += timeout;
+                                continue;
+                            }
+                            read => read?,
+                        };
+                        silence = Duration::ZERO;
                         if size == 0 {
                             return Err(Error::PeerDisconnected);
                         }
@@ -437,7 +450,7 @@ mod tests {
 
             for piece in 0..ITERATIONS {
                 let msg = rb
-                    .read_message(&mut reader, Duration::from_millis(1000))
+                    .read_message(&mut reader, Duration::from_millis(1000), |_| false)
                     .await
                     .unwrap();
                 let utdata = match msg {
@@ -529,7 +542,10 @@ mod tests {
         };
 
         pollster::block_on(async {
-            let msg = rb.read_message(&mut src, Duration::ZERO).await.unwrap();
+            let msg = rb
+                .read_message(&mut src, Duration::ZERO, |_| false)
+                .await
+                .unwrap();
             match msg {
                 Message::Piece(p) => {
                     assert_eq!(p.index, 42);
@@ -539,7 +555,7 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(matches!(
-                rb.read_message(&mut src, Duration::ZERO)
+                rb.read_message(&mut src, Duration::ZERO, |_| false)
                     .await
                     .expect_err("expected error"),
                 crate::Error::PeerDisconnected,

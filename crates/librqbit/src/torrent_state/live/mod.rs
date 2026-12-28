@@ -1052,6 +1052,24 @@ struct PeerHandler {
 }
 
 impl PeerConnectionHandler for &'_ PeerHandler {
+    fn may_be_silent(&self, silence: Duration, read_timeout: Duration) -> bool {
+        // Other clients send a keep-alive every 2 minutes.
+        const MAX_SILENCE: Duration = Duration::from_secs(150);
+        const MAX_SILENCE_NO_FREE_SLOTS: Duration = Duration::from_secs(30);
+        let max = if self.state.peer_semaphore.available_permits() == 0 {
+            MAX_SILENCE_NO_FREE_SLOTS
+        } else {
+            MAX_SILENCE
+        };
+        silence < max
+            && (self.is_choked()
+                || self
+                    .state
+                    .peers
+                    .with_live(self.addr, |live| live.owes_data(read_timeout))
+                    == Some(false))
+    }
+
     fn on_connected(&self, connection_time: Duration) {
         self.counters
             .outgoing_connections

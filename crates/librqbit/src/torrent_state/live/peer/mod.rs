@@ -3,6 +3,7 @@ pub mod stats;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
+use std::time::{Duration, Instant};
 
 use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
@@ -279,6 +280,8 @@ pub(crate) struct LivePeerState {
     // Unchokes since the last chunk that made us send requests again.
     fruitless_unchokes: u32,
 
+    last_request: Option<Instant>,
+
     request_slots_changed: Arc<Notify>,
 
     // The main channel to send requests to peer.
@@ -303,6 +306,7 @@ impl LivePeerState {
             inflight_requests: Default::default(),
             late_cancelled_request_tolerance: 0,
             fruitless_unchokes: 0,
+            last_request: None,
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
@@ -321,7 +325,14 @@ impl LivePeerState {
         self.inflight_requests.len()
     }
 
+    /// Has requests that it had `time` to answer.
+    pub fn owes_data(&self, time: Duration) -> bool {
+        !self.inflight_requests.is_empty()
+            && self.last_request.is_some_and(|at| at.elapsed() >= time)
+    }
+
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
+        self.last_request = Some(Instant::now());
         self.inflight_requests.insert(chunk)
     }
 
@@ -352,6 +363,7 @@ impl LivePeerState {
         if self.fruitless_unchokes > MAX_FRUITLESS_UNCHOKES {
             return false;
         }
+        self.last_request = Some(Instant::now());
         let mut chunks: Vec<_> = self.inflight_requests.iter().collect();
         chunks.sort_unstable_by_key(|c| (c.piece_index.get(), c.offset));
         for c in chunks {

@@ -25,8 +25,8 @@ use tokio::{
 };
 
 use crate::{
-    AddTorrent, AddTorrentOptions, ConnectionOptions, CreateTorrentOptions, ListenerOptions,
-    Session, SessionOptions, create_torrent,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, CreateTorrentOptions,
+    ListenerOptions, Session, SessionOptions, create_torrent,
     limits::LimitsConfig,
     spawn_utils::BlockingSpawner,
     tests::test_util::{create_default_random_dir_with_torrents, setup_test_logging},
@@ -508,7 +508,7 @@ async fn test_many_peers_are_not_dialled_at_once() -> anyhow::Result<()> {
         .await?;
         tokio::time::sleep(Duration::from_secs(1)).await;
         let dialled = client.session.stats_snapshot().connections.tcp.v4.attempts;
-        assert!((30..60).contains(&dialled), "{dialled}");
+        assert!((30..80).contains(&dialled), "{dialled}");
         Ok(())
     })
     .await
@@ -621,6 +621,71 @@ async fn test_a_free_slot_goes_to_a_peer_that_never_failed() -> anyhow::Result<(
         }
         // it was waiting for the slot too
         timeout(Duration::from_secs(20), failing.accept()).await??;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_peers_known_to_be_alive_are_handed_on_first() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let silent = (0..20)
+            .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut peers = silent
+            .iter()
+            .map(|l| l.local_addr())
+            .collect::<Result<Vec<_>, _>>()?;
+        let alive = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let sender = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        peers.extend([alive.local_addr()?, sender.local_addr()?]);
+
+        let dir = TempDir::with_prefix("rqbit_fake_peer_client")?;
+        let session = Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                connect: Some(ConnectionOptions::default()),
+                ipv4_only: true,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let magnet = format!("magnet:?xt=urn:btih:{}", seed.info_hash.as_string());
+        let listed = session.add_torrent(
+            AddTorrent::from_url(magnet),
+            Some(AddTorrentOptions {
+                list_only: true,
+                initial_peers: Some(peers),
+                ..Default::default()
+            }),
+        );
+        let serve = async {
+            let mut peer = FakePeer::accept_seeding(&alive, seed.info_hash).await?;
+            // what comes after the handshake shows that ours was read
+            anyhow::ensure!(matches!(
+                peer.recv(Duration::from_secs(5)).await,
+                Recv::Msg(_)
+            ));
+            let (mut from, _) = sender.accept().await?;
+            let mut to = TcpStream::connect(seed.addr()).await?;
+            let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+            drop(peer);
+            anyhow::Ok(())
+        };
+        let (listed, served) = tokio::join!(listed, serve);
+        served?;
+        let AddTorrentResponse::ListOnly(listed) = listed? else {
+            bail!("not a list");
+        };
+        assert_eq!(listed.seen_peers.len(), 22);
+        assert_eq!(
+            listed.seen_peers[..2],
+            [sender.local_addr()?, alive.local_addr()?]
+        );
         Ok(())
     })
     .await

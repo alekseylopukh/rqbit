@@ -1,9 +1,15 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    net::SocketAddr,
+    sync::Arc,
+};
 
 use anyhow::Context;
 use buffers::ByteBufOwned;
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
+use itertools::Itertools;
 use librqbit_core::torrent_metainfo::TorrentMetaV1Info;
+use parking_lot::Mutex;
 use tracing::{Instrument, debug, debug_span};
 
 use crate::{
@@ -19,7 +25,8 @@ pub enum ReadMetainfoResult<Rx> {
         info: TorrentMetaV1Info<ByteBufOwned>,
         info_bytes: ByteBufOwned,
         rx: Rx,
-        seen: HashSet<SocketAddr>,
+        /// The one that sent the metadata, others that answered, the rest.
+        seen: Vec<SocketAddr>,
     },
     ChannelClosed {
         #[allow(dead_code)]
@@ -36,19 +43,19 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
 ) -> ReadMetainfoResult<A> {
-    let mut seen = HashSet::<SocketAddr>::new();
+    const MAX_CONNECTIONS: usize = 128;
+
+    let mut waiting: VecDeque<SocketAddr> = initial_addrs.into();
+    let mut seen: HashSet<SocketAddr> = waiting.iter().copied().collect();
     let mut addrs = addrs_stream;
+    let alive = Arc::new(Mutex::new(Vec::new()));
 
-    let semaphore = tokio::sync::Semaphore::new(128);
-
-    let read_info_guarded = |addr| {
-        let semaphore = &semaphore;
+    let read_info = |addr| {
         let connector = connector.clone();
         let client_name_and_version = client_name_and_version.clone();
+        let alive = alive.clone();
         async move {
-            let token = semaphore.acquire().await?;
-            connector.wait_to_dial().await;
-            let ret = peer_info_reader::read_metainfo_from_peer(
+            peer_info_reader::read_metainfo_from_peer(
                 addr,
                 peer_id,
                 info_hash,
@@ -58,33 +65,32 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
                 BlockingSpawner::new(1),
                 connector,
                 client_name_and_version,
+                alive,
             )
             .instrument(debug_span!("read_metainfo_from_peer", ?addr))
             .await
-            .with_context(|| format!("error reading metainfo from {addr}"));
-            drop(token);
-            ret
+            .map(|(info, info_bytes)| (addr, info, info_bytes))
+            .with_context(|| format!("error reading metainfo from {addr}"))
         }
     };
 
     let mut unordered = FuturesUnordered::new();
 
-    for a in initial_addrs {
-        seen.insert(a);
-        unordered.push(read_info_guarded(a));
-    }
-
     let mut addrs_completed = false;
 
     loop {
-        if addrs_completed && unordered.is_empty() {
+        if addrs_completed && waiting.is_empty() && unordered.is_empty() {
             return ReadMetainfoResult::ChannelClosed { seen };
         }
 
         tokio::select! {
             done = unordered.next(), if !unordered.is_empty() => {
                 match done {
-                    Some(Ok((info, info_bytes))) => return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs },
+                    Some(Ok((sender, info, info_bytes))) => {
+                        let alive = std::mem::take(&mut *alive.lock());
+                        let seen = [sender].into_iter().chain(alive).chain(seen).unique().collect();
+                        return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs };
+                    }
                     Some(Err(e)) => {
                         debug!("{:#}", e);
                     },
@@ -92,11 +98,16 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
                 }
             }
 
+            // one wait for all, so that a torrent's own dialling gets its turns too
+            _ = connector.wait_to_dial(), if !waiting.is_empty() && unordered.len() < MAX_CONNECTIONS => {
+                unordered.extend(waiting.pop_front().map(&read_info));
+            }
+
             next_addr = addrs.next(), if !addrs_completed => {
                 match next_addr {
                     Some(addr) => {
                         if seen.insert(addr) {
-                            unordered.push(read_info_guarded(addr));
+                            waiting.push_back(addr);
                         }
                         continue;
                     },

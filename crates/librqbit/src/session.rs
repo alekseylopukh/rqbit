@@ -1772,13 +1772,7 @@ impl Session {
                         info_bytes.0,
                     )?,
                     peer_rx: rx,
-                    seen_peers: {
-                        let seen = seen.into_iter().collect_vec();
-                        for peer in &seen {
-                            trace!(?peer, "seen")
-                        }
-                        seen
-                    },
+                    seen_peers: seen,
                 })
             }
             ReadMetainfoResult::ChannelClosed { .. } => {

@@ -130,7 +130,7 @@ gen_stats!(ConnectStatsAtomic ConnectStatsSnapshot, [], [
 
 /// New outgoing connections: each takes an entry in the tables of a home router, and most of the
 /// addresses are dead.
-const DIALS_PER_SECOND: NonZeroU32 = NonZeroU32::new(10).unwrap();
+const DIALS_PER_SECOND: NonZeroU32 = NonZeroU32::new(30).unwrap();
 const DIALS_AT_ONCE: NonZeroU32 = NonZeroU32::new(30).unwrap();
 
 #[derive(Debug)]

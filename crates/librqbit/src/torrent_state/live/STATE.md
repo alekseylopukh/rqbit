@@ -91,8 +91,9 @@ QUEUED → IN_FLIGHT → COMPLETED
    - Returns `AcquireResult::Reserved(p)` or `AcquireResult::Stolen { piece, from_peer }`
 
 2. Chunk requesting:
-   - For each chunk in piece, insert into `inflight_requests`
-   - Send Request message to peer
+   - First the chunks nobody was asked for, then those that one other peer was asked for, then two
+   - Insert each into `inflight_requests` and send a Request message to the peer
+   - Chunks others were asked for go in batches of 1, 2, 4..., each after the answers to the last one, or 1 s
 
 3. Data arrival (`on_incoming_piece`):
    - Remove chunk from `inflight_requests`

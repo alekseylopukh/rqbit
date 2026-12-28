@@ -26,6 +26,9 @@ pub const MAX_HELPERS: usize = 2;
 /// peer needs on average for a whole piece, and at most this long.
 pub const HELP_AFTER_MAX: Duration = Duration::from_secs(1);
 
+/// At least this long if every chunk was asked for already: most of them are on their way.
+const ALL_REQUESTED_HELP_AFTER: Duration = Duration::from_millis(300);
+
 /// How long a peer that chokes us keeps a piece nobody may help with. Other clients choose whom
 /// to unchoke every 10 to 30 seconds.
 const CHOKED_OWNER_KEEPS: Duration = Duration::from_secs(30);
@@ -55,6 +58,8 @@ pub struct InflightPiece {
     pub restarts: u32,
     /// Since when its owner chokes us.
     pub choked_since: Option<Instant>,
+    /// Every chunk was asked for: a helper is of use only if the piece is late.
+    pub all_requested: bool,
 }
 
 impl InflightPiece {
@@ -202,7 +207,12 @@ impl PieceTracker {
                         && !self.no_helpers.contains(&piece)
                         && !info.is_downloaded_by(req.peer)
                         && info.helpers.len() < MAX_HELPERS
-                        && info.started.elapsed() >= help_after =>
+                        && info.started.elapsed()
+                            >= if info.all_requested {
+                                help_after.max(ALL_REQUESTED_HELP_AFTER)
+                            } else {
+                                help_after
+                            } =>
                 {
                     info.helpers.push(req.peer);
                     info.shared = true;
@@ -272,6 +282,7 @@ impl PieceTracker {
                 shared: false,
                 restarts: 0,
                 choked_since: None,
+                all_requested: false,
                 started: Instant::now(),
             },
         );
@@ -337,6 +348,7 @@ impl PieceTracker {
         info.helpers.retain(|h| *h != req.peer);
         info.started = Instant::now();
         info.choked_since = None;
+        info.all_requested = false;
 
         Some(AcquireResult::Stolen {
             piece,
@@ -393,6 +405,10 @@ impl PieceTracker {
     /// Returns the number of pieces released.
     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
         for info in self.inflight.values_mut() {
+            if !info.is_downloaded_by(peer) {
+                continue;
+            }
+            info.all_requested = false;
             info.helpers.retain(|h| *h != peer);
             if info.peer == peer && !info.helpers.is_empty() {
                 info.peer = info.helpers.remove(0);
@@ -421,20 +437,30 @@ impl PieceTracker {
     pub fn on_choked_by(&mut self, peer: PeerHandle) -> Vec<ValidPieceIndex> {
         let mut released = Vec::new();
         for (piece, info) in &mut self.inflight {
+            if !info.is_downloaded_by(peer) {
+                continue;
+            }
+            info.all_requested = false;
             if info.peer == peer && !info.helpers.is_empty() {
                 info.peer = info.helpers.remove(0);
                 info.choked_since = None;
             } else if let Some(i) = info.helpers.iter().position(|h| *h == peer) {
                 info.helpers.remove(i);
             } else {
-                if info.peer == peer {
-                    info.choked_since.get_or_insert_with(Instant::now);
-                }
+                info.choked_since.get_or_insert_with(Instant::now);
                 continue;
             }
             released.push(*piece);
         }
         released
+    }
+
+    pub fn on_all_requested(&mut self, piece: ValidPieceIndex, peer: PeerHandle) {
+        if let Some(info) = self.inflight.get_mut(&piece)
+            && info.is_downloaded_by(peer)
+        {
+            info.all_requested = true;
+        }
     }
 
     pub fn on_unchoked_by(&mut self, peer: PeerHandle) {
@@ -1118,6 +1144,23 @@ mod tests {
         assert_eq!(info.helpers.len(), MAX_HELPERS);
         assert!(info.is_downloaded_by(peer(2)));
         assert!(!info.is_downloaded_by(peer(9)));
+    }
+
+    #[test]
+    fn help_with_a_fully_requested_piece_comes_a_bit_later() {
+        let file_infos = make_test_file_infos(20);
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
+        acquire(&mut tracker, peer(1), &[0], &file_infos);
+        tracker.on_all_requested(index(0), peer(1));
+        assert!(matches!(
+            acquire(&mut tracker, peer(2), &[0], &file_infos),
+            AcquireResult::Reserved(p) if p != index(0)
+        ));
+        std::thread::sleep(ALL_REQUESTED_HELP_AFTER);
+        assert!(matches!(
+            acquire(&mut tracker, peer(2), &[0], &file_infos),
+            AcquireResult::Helping(p) if p == index(0)
+        ));
     }
 
     #[test]

@@ -211,6 +211,7 @@ impl<V> RequestWithSpan<V> {
 pub(crate) enum ControlRequest {
     ConnectRequest(SocketAddr, ConnectToken, ConnectRequest),
     ConnectDropped(SocketAddr, ConnectToken),
+    ResendSyn(SocketAddr, ConnectToken),
 
     Shutdown(StreamRecvKey),
 }
@@ -220,6 +221,9 @@ impl std::fmt::Debug for ControlRequest {
         match self {
             ControlRequest::ConnectRequest(socket_addr, token, _) => {
                 write!(f, "ConnectRequest({socket_addr}, {token})")
+            }
+            ControlRequest::ResendSyn(socket_addr, token) => {
+                write!(f, "ResendSyn({socket_addr}, {token})")
             }
             ControlRequest::ConnectDropped(socket_addr, token) => {
                 write!(f, "ConnectDropped({socket_addr}, {token})")
@@ -238,10 +242,14 @@ struct Connecting {
     token: ConnectToken,
     start: Instant,
     seq_nr: SeqNr,
+    connection_id: SeqNr,
     requester: ConnectRequest,
 }
 
 const MAX_CONNECTING_PER_ADDR: usize = 4;
+
+/// Doubles after every resend.
+const FIRST_SYN_RESEND: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct ConnectingPerAddr {
@@ -276,6 +284,10 @@ impl ConnectingPerAddr {
             }
         }
         None
+    }
+
+    fn get_by_token(&mut self, token: ConnectToken) -> Option<&mut Connecting> {
+        self.slots.iter_mut().flatten().find(|c| c.token == token)
     }
 
     fn pop_by_token(&mut self, token: ConnectToken) -> Option<Connecting> {
@@ -445,6 +457,19 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
         self.next_connection_id
     }
 
+    fn syn(&self, connection_id: SeqNr, seq_nr: SeqNr) -> [u8; UTP_HEADER as usize] {
+        let header = UtpHeader {
+            htype: Type::ST_SYN,
+            connection_id,
+            timestamp_microseconds: (self.env.now() - self.socket.created).as_millis() as u32,
+            seq_nr,
+            ..Default::default()
+        };
+        let mut buf = [0u8; UTP_HEADER as usize];
+        header.serialize(&mut buf).unwrap();
+        buf
+    }
+
     // This would only block if the socket TX is full. It will block the dispatcher but it's a resonable tradeoff.
     #[tracing::instrument(level = "trace", skip(self))]
     async fn on_control(&mut self, msg: ControlRequest) {
@@ -456,19 +481,8 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                     return;
                 }
                 let conn_id = self.get_next_free_conn_id(addr);
-                let header = UtpHeader {
-                    htype: Type::ST_SYN,
-                    connection_id: conn_id,
-                    timestamp_microseconds: (self.env.now() - self.socket.created).as_millis()
-                        as u32,
-                    timestamp_difference_microseconds: 0,
-                    wnd_size: 0,
-                    seq_nr: self.env.random_u16().into(),
-                    ack_nr: 0.into(),
-                    extensions: Default::default(),
-                };
-                let mut buf = [0u8; UTP_HEADER as usize];
-                header.serialize(&mut buf).unwrap();
+                let seq_nr = self.env.random_u16().into();
+                let buf = self.syn(conn_id, seq_nr);
                 match self.socket.transport.send_to(&buf, addr).await {
                     Ok(len) if len == buf.len() => {}
                     Ok(len) => {
@@ -488,7 +502,8 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                 }
                 let c = Connecting {
                     token,
-                    seq_nr: header.seq_nr,
+                    seq_nr,
+                    connection_id: conn_id,
                     requester: sender,
                     start: self.env.now(),
                 };
@@ -497,6 +512,22 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                 } else {
                     // This is super rare, can be warn.
                     warn!("too many concurrent connectins to {addr}");
+                }
+            }
+            ControlRequest::ResendSyn(addr, token) => {
+                let now = self.env.now();
+                let Some(c) = self
+                    .connecting
+                    .get_mut(&addr)
+                    .and_then(|p| p.get_by_token(token))
+                else {
+                    return;
+                };
+                c.start = now;
+                let (connection_id, seq_nr) = (c.connection_id, c.seq_nr);
+                let buf = self.syn(connection_id, seq_nr);
+                if let Err(e) = self.socket.transport.send_to(&buf, addr).await {
+                    debug!(?addr, "error sending SYN again: {e:#}");
                 }
             }
             ControlRequest::ConnectDropped(addr, token) => {
@@ -917,7 +948,19 @@ impl<T: Transport, Env: UtpEnvironment> UtpSocket<T, Env> {
             &self.control_requests,
         );
 
-        let stream_or_err = rx.await.ok().ok_or(Error::DispatcherDead)?;
+        tokio::pin!(rx);
+        let mut resend_after = FIRST_SYN_RESEND;
+        let stream_or_err = loop {
+            match tokio::time::timeout(resend_after, &mut rx).await {
+                Ok(r) => break r.ok().ok_or(Error::DispatcherDead)?,
+                Err(_) => {
+                    resend_after *= 2;
+                    let _ = self
+                        .control_requests
+                        .send(ControlRequest::ResendSyn(remote, token));
+                }
+            }
+        };
         send_drop_guard.disarm();
         if stream_or_err.is_ok() {
             fail_guard.disarm();
@@ -1015,7 +1058,35 @@ mod tests {
     };
     use tracing::{Instrument, debug_span, info};
 
-    use crate::test_util::{MockUtpStream, setup_test_logging, transport::MockInterface};
+    use crate::{
+        UtpSocketUdp,
+        test_util::{MockUtpStream, setup_test_logging, transport::MockInterface},
+    };
+
+    #[tokio::test]
+    async fn a_lost_syn_is_sent_again() -> anyhow::Result<()> {
+        let localhost = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let deaf = tokio::net::UdpSocket::bind(localhost).await?;
+        let addr = deaf.local_addr()?;
+        let client = UtpSocketUdp::new_udp(localhost).await?;
+        let (connected, accepted) = try_join!(
+            async { client.connect(addr).await.context("connect") },
+            async {
+                deaf.recv_from(&mut [0u8; 64]).await?;
+                drop(deaf);
+                let server = UtpSocketUdp::new_udp(addr).await?;
+                let stream = tokio::time::timeout(Duration::from_secs(5), server.accept())
+                    .await
+                    .context("the SYN never came again")??;
+                Ok(stream)
+            }
+        )?;
+        let (_, mut w) = connected.split();
+        let (mut r, _w) = accepted.split();
+        w.write_u32(42).await?;
+        assert_eq!(r.read_u32().await?, 42);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_echo() -> anyhow::Result<()> {

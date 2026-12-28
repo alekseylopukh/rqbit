@@ -53,13 +53,3 @@ futures = "0.3"
 clap = { version = "4.5.29", features = ["derive"] }
 libutp-rs2 = { version = "0.1.4" }
 approx = "0.5.1"
-
-[profile.release]
-panic = "abort"
-debug = true
-
-[profile.release-small]
-inherits = "release"
-panic = "abort"
-debug = false
-strip = true

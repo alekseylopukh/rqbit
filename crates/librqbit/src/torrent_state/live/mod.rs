@@ -2610,7 +2610,10 @@ impl PeerHandler {
                         .get_pieces_mut()?
                         .mark_piece_hash_failed(chunk_info.piece_index);
                     state.new_pieces_notify.notify_waiters();
-                    state.peers.with_peer_mut(addr, "ban", |p| p.banned = true);
+                    // a lone peer may be the only one with the other pieces
+                    if !state.shared.options.lone_peers.contains(&addr) {
+                        state.peers.with_peer_mut(addr, "ban", |p| p.banned = true);
+                    }
                     anyhow::bail!("i am probably a bogus peer. dying.")
                 }
             };

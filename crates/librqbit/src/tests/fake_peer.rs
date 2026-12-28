@@ -20,7 +20,7 @@ use librqbit_core::Id20;
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     time::timeout,
 };
 
@@ -122,6 +122,28 @@ impl FakePeer {
             .context("no handshake reply")?
             .context("handshake reply")?;
         anyhow::ensure!(&reply[28..48] == info_hash.0.as_slice(), "wrong info hash");
+        Ok(p)
+    }
+
+    /// The next connection to `listener`, as a peer that has every piece.
+    pub(super) async fn accept_seeding(
+        listener: &TcpListener,
+        info_hash: Id20,
+    ) -> anyhow::Result<Self> {
+        let (mut stream, local) = timeout(Duration::from_secs(30), listener.accept())
+            .await
+            .context("no connection")??;
+        stream.read_exact(&mut [0; 68]).await?;
+        stream
+            .write_all(&handshake_bytes(info_hash, &peer_id(b"-FK0001-")))
+            .await?;
+        let mut p = Self {
+            stream,
+            buf: Vec::new(),
+            local,
+        };
+        p.bitfield(&[0b1111_0000]).await?;
+        p.unchoke().await?;
         Ok(p)
     }
 
@@ -396,6 +418,7 @@ pub(super) async fn start_seeder(opts: SeederOpts) -> anyhow::Result<Fixture> {
 pub(super) struct ClientOpts {
     pub(super) listen: bool,
     pub(super) initial_peers: Vec<SocketAddr>,
+    pub(super) lone_peers: Vec<SocketAddr>,
 }
 
 /// A client downloading the torrent of `seed` into an empty folder.
@@ -421,6 +444,7 @@ pub(super) async fn start_client(seed: &Fixture, opts: ClientOpts) -> anyhow::Re
             Some(AddTorrentOptions {
                 paused: false,
                 initial_peers: (!opts.initial_peers.is_empty()).then_some(opts.initial_peers),
+                lone_peers: opts.lone_peers,
                 ..Default::default()
             }),
         )
@@ -493,7 +517,7 @@ async fn test_many_peers_are_not_dialled_at_once() -> anyhow::Result<()> {
 async fn test_no_reconnect_to_a_peer_that_sent_a_bad_piece() -> anyhow::Result<()> {
     run(async {
         let seed = start_seeder(SeederOpts::default()).await?;
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let client = start_client(
             &seed,
             ClientOpts {
@@ -502,17 +526,7 @@ async fn test_no_reconnect_to_a_peer_that_sent_a_bad_piece() -> anyhow::Result<(
             },
         )
         .await?;
-        let (mut stream, local) = listener.accept().await?;
-        stream.read_exact(&mut [0; 68]).await?;
-        let handshake = handshake_bytes(client.info_hash, &peer_id(b"-FK0001-"));
-        stream.write_all(&handshake).await?;
-        let mut peer = FakePeer {
-            stream,
-            buf: Vec::new(),
-            local,
-        };
-        peer.bitfield(&[0b1111_0000]).await?;
-        peer.unchoke().await?;
+        let mut peer = FakePeer::accept_seeding(&listener, client.info_hash).await?;
         while let Recv::Msg(m) = peer.recv(Duration::from_secs(5)).await {
             if let Wire::Request(piece, begin, len) = m
                 && peer
@@ -526,6 +540,46 @@ async fn test_no_reconnect_to_a_peer_that_sent_a_bad_piece() -> anyhow::Result<(
         drop(peer);
         let again = timeout(Duration::from_secs(22), listener.accept()).await;
         assert!(again.is_err(), "connected again");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_lone_peer_with_a_bad_piece_delivers_the_others() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let client = start_client(
+            &seed,
+            ClientOpts {
+                initial_peers: vec![addr],
+                lone_peers: vec![addr],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let mut peer = FakePeer::accept_seeding(&listener, client.info_hash).await?;
+        while let Recv::Msg(m) = peer.recv(Duration::from_secs(5)).await {
+            if let Wire::Request(0, begin, len) = m {
+                peer.piece(0, begin, &vec![0; len as usize]).await?;
+            }
+        }
+        drop(peer);
+
+        let mut peer = FakePeer::accept_seeding(&listener, client.info_hash).await?;
+        while client.handle.stats().progress_bytes < ((PIECES - 1) * PIECE_LEN) as u64 {
+            match peer.recv(Duration::from_millis(100)).await {
+                Recv::Msg(Wire::Request(piece, begin, len)) if piece != 0 => {
+                    peer.piece(piece, begin, seed.block(piece, begin, len))
+                        .await?
+                }
+                Recv::Closed => bail!("closed"),
+                _ => {}
+            }
+        }
         Ok(())
     })
     .await

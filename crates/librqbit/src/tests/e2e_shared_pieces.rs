@@ -102,6 +102,7 @@ async fn test_peers_that_share_pieces_send_little_twice() -> anyhow::Result<()> 
         .iter()
         .filter_map(|(_, h)| h.live().map(|l| l.get_uploaded_bytes()))
         .sum();
+    assert!(sent >= SIZE as u64, "sent {sent} of {SIZE}");
     assert!(sent < SIZE as u64 * 11 / 10, "sent {sent} of {SIZE}");
     Ok(())
 }

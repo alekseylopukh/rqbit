@@ -2012,8 +2012,8 @@ impl PeerHandler {
                 }
             };
 
-            // The owner of a piece and its helpers each start at another offset and skip chunks
-            // that someone already sent, so they split the piece.
+            // The owner of a piece and its helpers each start at another offset, so they split the
+            // piece.
             let mut chunks: Vec<_> = self.state.lengths.iter_chunk_infos(next).collect();
             let slot = self
                 .state
@@ -2097,7 +2097,12 @@ impl PeerHandler {
 
                     if asked > 0 {
                         if batch_left == 0 {
-                            aframe!(self.wait_for_requested_chunks(next)).await;
+                            // two peers that both lost a request would wait for each other
+                            let _ = aframe!(tokio::time::timeout(
+                                Duration::from_secs(1),
+                                self.wait_for_requested_chunks(next)
+                            ))
+                            .await;
                             batch_left = batch;
                             batch *= 2;
                         }

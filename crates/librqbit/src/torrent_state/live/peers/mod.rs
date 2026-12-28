@@ -1,4 +1,8 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::Arc,
+};
 
 use dashmap::DashMap;
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
@@ -134,6 +138,14 @@ impl PeerStates {
         live.seeder = seeder;
         self.stats.seeder_flag_changed(seeder);
         self.session_stats.seeder_flag_changed(seeder);
+    }
+
+    /// Bytes per second of the live peers that sent enough to tell.
+    pub fn speeds(&self) -> HashMap<PeerHandle, f64> {
+        self.states
+            .iter()
+            .filter_map(|p| Some((*p.key(), p.get_live()?.speed.bytes_per_sec?)))
+            .collect()
     }
 
     pub fn is_chunk_requested_from(&self, peer: PeerHandle, chunk: &ChunkInfo) -> bool {

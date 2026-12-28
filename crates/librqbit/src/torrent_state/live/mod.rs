@@ -1768,6 +1768,7 @@ impl PeerHandler {
         // Steal info to process after releasing the peer lock
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
 
+        let speeds = self.state.peers.speeds();
         let result = self
             .state
             .peers
@@ -1785,6 +1786,7 @@ impl PeerHandler {
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
+                    speeds: &speeds,
                     lone_peers: &self.state.shared.options.lone_peers,
                     priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
                     later_pieces: &self.state.streams.later_pieces(&self.state.lengths),

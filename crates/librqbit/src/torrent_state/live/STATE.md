@@ -229,7 +229,8 @@ Care must be taken when modifying state transition logic to maintain this orderi
 `PieceTracker::acquire_piece()` uses a three-phase strategy:
 
 1. **Try steal (10x threshold)** - Very slow peers get pieces stolen first
-2. **Try reserve** - Check priority pieces, then queue_pieces
+2. **Try reserve** - Check priority pieces, then queue_pieces. An urgent piece that is taken is shared: with up to 2
+   helpers, and a peer 3x faster than all of them joins at once or takes the place of the slowest (`Stolen`)
 3. **Try steal (3x threshold)** - Moderately slow peers as fallback
 
 This balances fairness with efficiency - we prefer reserving new pieces but will steal from slow peers to avoid bottlenecks.

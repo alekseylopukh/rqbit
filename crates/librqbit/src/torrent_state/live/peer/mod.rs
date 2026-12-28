@@ -302,7 +302,7 @@ pub(crate) struct Speed {
     /// The first chunk of the current measurement.
     since: Option<Instant>,
     bytes: u64,
-    bytes_per_sec: Option<f64>,
+    pub bytes_per_sec: Option<f64>,
 }
 
 impl Speed {
@@ -379,7 +379,7 @@ pub(crate) struct LivePeerState {
     // Since when it could have answered: the first request, or the last chunk that came.
     owes_since: Instant,
 
-    speed: Speed,
+    pub speed: Speed,
 
     request_slots_changed: Arc<Notify>,
 

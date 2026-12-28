@@ -27,6 +27,10 @@ pub const MAX_HELPERS: usize = 2;
 /// peer needs on average for a whole piece, and at most this long.
 pub const HELP_AFTER_MAX: Duration = Duration::from_secs(1);
 
+/// A peer this many times faster than all who download an urgent piece joins them at once, and
+/// takes the place of the slowest if there are enough.
+const CLEARLY_FASTER: f64 = 3.;
+
 /// At least this long if every chunk was asked for already: most of them are on their way.
 const ALL_REQUESTED_HELP_AFTER: Duration = Duration::from_millis(300);
 
@@ -83,6 +87,26 @@ impl InflightPiece {
         true
     }
 
+    /// The slowest of those who download the piece, if the peer is clearly faster than each.
+    fn slowest_if_all_slower(
+        &self,
+        peer: PeerHandle,
+        speeds: &HashMap<PeerHandle, f64>,
+    ) -> Option<PeerHandle> {
+        let slower_than = speeds.get(&peer)? / CLEARLY_FASTER;
+        let mut slowest = (self.peer, f64::INFINITY);
+        for p in std::iter::once(&self.peer).chain(&self.helpers) {
+            let speed = *speeds.get(p)?;
+            if speed > slower_than {
+                return None;
+            }
+            if speed < slowest.1 {
+                slowest = (*p, speed);
+            }
+        }
+        Some(slowest.0)
+    }
+
     /// Whether the peer may help with the piece or take it over.
     fn is_open_to(&self, peer: PeerHandle, lone_peers: &[PeerHandle]) -> bool {
         !self.is_downloaded_by(peer)
@@ -95,7 +119,7 @@ impl InflightPiece {
 pub enum AcquireResult {
     /// A new piece was reserved from the queue.
     Reserved(ValidPieceIndex),
-    /// A piece was stolen from a slower peer.
+    /// A piece was stolen from a slower peer, or its place among those who download it.
     Stolen {
         piece: ValidPieceIndex,
         from_peer: PeerHandle,
@@ -117,6 +141,8 @@ where
     pub peer: PeerHandle,
     /// The peer's average piece download time (for steal calculations).
     pub peer_avg_time: Option<Duration>,
+    /// Bytes per second of the peers that sent enough to tell.
+    pub speeds: &'a HashMap<PeerHandle, f64>,
     /// Peers that never share a piece with each other.
     pub lone_peers: &'a [PeerHandle],
     /// Priority pieces to check first (e.g., for streaming).
@@ -193,7 +219,8 @@ impl PieceTracker {
     /// The acquisition strategy is:
     /// 1. Try to steal a piece from a peer that's 10x slower
     /// 2. Walk the priority pieces in order: reserve the first free one, or
-    ///    help with one of the first [`URGENT_PIECES`] if it is taking long
+    ///    help with one of the first [`URGENT_PIECES`] if it is taking long or only much slower
+    ///    peers are on it
     /// 3. Try to reserve a piece from the queue, what a stream reads later first
     /// 4. Try to steal a piece from a peer that's 3x slower
     /// 5. Help with the piece that has been in flight the longest
@@ -227,25 +254,34 @@ impl PieceTracker {
             if self.hashing.contains(&piece) || !(req.peer_has_piece)(piece) {
                 continue;
             }
-            match self.inflight.get_mut(&piece) {
-                None => return self.reserve_piece(piece, req.peer),
-                Some(info)
-                    if urgent
-                        && !self.no_helpers.contains(&piece)
-                        && info.is_open_to(req.peer, req.lone_peers)
-                        && info.helpers.len() < MAX_HELPERS
-                        && info.started.elapsed()
-                            >= if info.all_requested {
-                                help_after.max(ALL_REQUESTED_HELP_AFTER)
-                            } else {
-                                help_after
-                            } =>
+            let Some(info) = self.inflight.get_mut(&piece) else {
+                return self.reserve_piece(piece, req.peer);
+            };
+            if !urgent
+                || self.no_helpers.contains(&piece)
+                || !info.is_open_to(req.peer, req.lone_peers)
+            {
+                continue;
+            }
+            let slowest = info.slowest_if_all_slower(req.peer, req.speeds);
+            if info.helpers.len() < MAX_HELPERS {
+                let help_after = if info.all_requested {
+                    help_after.max(ALL_REQUESTED_HELP_AFTER)
+                } else {
+                    help_after
+                };
+                if slowest.is_some() && !info.all_requested || info.started.elapsed() >= help_after
                 {
                     info.helpers.push(req.peer);
                     info.shared = true;
                     return AcquireResult::Helping(piece);
                 }
-                Some(_) => {}
+            } else if let Some(from_peer) = slowest
+                && (req.can_steal)(piece)
+            {
+                info.leave(from_peer);
+                info.helpers.push(req.peer);
+                return AcquireResult::Stolen { piece, from_peer };
             }
         }
 
@@ -668,6 +704,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -703,6 +740,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -733,6 +771,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -768,6 +807,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -798,6 +838,7 @@ mod tests {
         let result2 = tracker.acquire_piece(AcquireRequest {
             peer: peer(2),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -829,6 +870,7 @@ mod tests {
         let piece_a1 = match tracker.acquire_piece(AcquireRequest {
             peer: peer_a,
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -843,6 +885,7 @@ mod tests {
         let piece_a2 = match tracker.acquire_piece(AcquireRequest {
             peer: peer_a,
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -859,6 +902,7 @@ mod tests {
         let piece_b = match tracker.acquire_piece(AcquireRequest {
             peer: peer_b,
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -896,6 +940,7 @@ mod tests {
             tracker.acquire_piece(AcquireRequest {
                 peer: peer(1),
                 peer_avg_time: None,
+                speeds: &HashMap::new(),
                 lone_peers: &[],
                 priority_pieces: std::iter::empty(),
                 later_pieces: &[],
@@ -928,6 +973,7 @@ mod tests {
         tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -939,6 +985,7 @@ mod tests {
         tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -958,6 +1005,7 @@ mod tests {
         let result = new_tracker.acquire_piece(AcquireRequest {
             peer: peer(2),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -998,6 +1046,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: priority.into_iter(),
             later_pieces: &[],
@@ -1025,6 +1074,7 @@ mod tests {
             tracker.acquire_piece(AcquireRequest {
                 peer: peer(id),
                 peer_avg_time: None,
+                speeds: &HashMap::new(),
                 lone_peers: &[],
                 priority_pieces: streamed.into_iter(),
                 later_pieces: &[],
@@ -1084,6 +1134,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -1134,6 +1185,7 @@ mod tests {
         let piece_0 = match tracker.acquire_piece(AcquireRequest {
             peer: peer_a,
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -1152,6 +1204,7 @@ mod tests {
         let piece_4 = match tracker.acquire_piece(AcquireRequest {
             peer: peer_a,
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -1176,6 +1229,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer_b,
             peer_avg_time: Some(Duration::from_millis(1)),
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: std::iter::empty(),
             later_pieces: &[],
@@ -1209,6 +1263,7 @@ mod tests {
         tracker.acquire_piece(AcquireRequest {
             peer,
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: priority.iter().map(|i| index(*i)),
             later_pieces: &[],
@@ -1235,6 +1290,7 @@ mod tests {
         while let AcquireResult::Reserved(p) = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            speeds: &HashMap::new(),
             lone_peers: &[],
             priority_pieces: [10, 11].into_iter().map(index),
             later_pieces: std::slice::from_ref(&(12..20)),
@@ -1275,6 +1331,51 @@ mod tests {
     }
 
     #[test]
+    fn a_much_faster_peer_does_not_wait_for_slow_ones_on_an_urgent_piece() {
+        let file_infos = make_test_file_infos(20);
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
+        let speeds = [(1, 30.), (2, 10.), (3, 20.), (4, 80.), (5, 90.), (6, 90.)]
+            .into_iter()
+            .map(|(p, speed)| (peer(p), speed))
+            .collect();
+        let acquire = |tracker: &mut PieceTracker, p| {
+            tracker.acquire_piece(AcquireRequest {
+                peer: peer(p),
+                // long enough for nobody to join a piece that has just begun
+                peer_avg_time: Some(Duration::from_secs(10)),
+                speeds: &speeds,
+                lone_peers: &[],
+                priority_pieces: std::iter::once(index(0)),
+                later_pieces: &[],
+                file_priorities: &make_default_file_priorities(&file_infos),
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| true,
+            })
+        };
+        let first = index(0);
+        assert!(matches!(acquire(&mut tracker, 1), AcquireResult::Reserved(p) if p == first));
+        assert!(matches!(acquire(&mut tracker, 2), AcquireResult::Reserved(p) if p != first));
+        assert!(matches!(acquire(&mut tracker, 4), AcquireResult::Reserved(p) if p != first));
+        assert!(matches!(acquire(&mut tracker, 5), AcquireResult::Helping(p) if p == first));
+        // no longer only slow ones
+        assert!(matches!(acquire(&mut tracker, 6), AcquireResult::Reserved(p) if p != first));
+
+        let info = tracker.inflight.get_mut(&first).unwrap();
+        info.helpers = vec![peer(2), peer(3)];
+        assert!(matches!(acquire(&mut tracker, 4), AcquireResult::Reserved(p) if p != first));
+        assert!(matches!(
+            acquire(&mut tracker, 5),
+            AcquireResult::Stolen { piece, from_peer } if piece == first && from_peer == peer(2)
+        ));
+        let info = tracker.get_inflight(first).unwrap();
+        assert_eq!(
+            (info.peer, &info.helpers[..]),
+            (peer(1), &[peer(3), peer(5)][..])
+        );
+    }
+
+    #[test]
     fn help_with_a_fully_requested_piece_comes_a_bit_later() {
         let file_infos = make_test_file_infos(20);
         let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
@@ -1301,6 +1402,7 @@ mod tests {
             tracker.acquire_piece(AcquireRequest {
                 peer: peer(p),
                 peer_avg_time: Some(Duration::from_nanos(1)),
+                speeds: &HashMap::new(),
                 lone_peers,
                 priority_pieces: std::iter::once(index(0)),
                 later_pieces: &[],
@@ -1449,6 +1551,7 @@ mod tests {
             let r = tracker.acquire_piece(AcquireRequest {
                 peer: peer(2),
                 peer_avg_time: None,
+                speeds: &HashMap::new(),
                 lone_peers: &[],
                 priority_pieces: std::iter::once(index(0)),
                 later_pieces: &[],
@@ -1483,6 +1586,7 @@ mod tests {
             let r = tracker.acquire_piece(AcquireRequest {
                 peer: peer(2),
                 peer_avg_time: Some(Duration::from_nanos(1)),
+                speeds: &HashMap::new(),
                 lone_peers: &[],
                 priority_pieces: std::iter::empty(),
                 later_pieces: &[],
@@ -1543,6 +1647,7 @@ mod tests {
             tracker.acquire_piece(AcquireRequest {
                 peer: who,
                 peer_avg_time: Some(Duration::from_nanos(1)),
+                speeds: &HashMap::new(),
                 lone_peers: &[],
                 priority_pieces: std::iter::once(index(0)),
                 later_pieces: &[],

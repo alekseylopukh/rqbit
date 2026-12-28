@@ -172,11 +172,12 @@ impl PeerStates {
     }
 
     /// The peers that have sent nothing for so long, the longest first: they choke us or have
-    /// nothing for us.
+    /// nothing for us. Without those that can't be connected to again.
     pub fn useless(&self, silent_for: Duration) -> Vec<PeerTx> {
         let mut useless: Vec<_> = self
             .states
             .iter()
+            .filter(|p| p.outgoing_address == Some(*p.key()))
             .filter_map(|p| p.get_live().map(|l| (l.last_chunk, l.tx.clone())))
             .filter(|(last_chunk, _)| last_chunk.elapsed() >= silent_for)
             .collect();
@@ -351,6 +352,9 @@ mod tests {
         };
         let a = tx_silent_for(a, 20);
         let b = tx_silent_for(b, 30);
+        let (incoming, _rx) = add_live_peer(&peers, "127.0.0.1:1237");
+        tx_silent_for(incoming, 40);
+        peers.with_peer_mut(incoming, "test", |p| p.outgoing_address = None);
         let useless = peers.useless(Duration::from_secs(10));
         assert_eq!(useless.len(), 2);
         assert!(useless[0].same_channel(&b) && useless[1].same_channel(&a));

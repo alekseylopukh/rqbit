@@ -6,9 +6,15 @@ use librqbit_core::compact_ip::{
 };
 use serde_derive::{Deserialize, Serialize};
 
+#[derive(Clone, Copy)]
 pub struct PexPeerInfo {
     pub flags: u8,
     pub addr: SocketAddr,
+}
+
+impl PexPeerInfo {
+    pub const SUPPORTS_UTP: u8 = 0x04;
+    pub const SUPPORTS_HOLEPUNCH: u8 = 0x08;
 }
 
 impl core::fmt::Debug for PexPeerInfo {
@@ -127,7 +133,7 @@ impl<'a> UtPex<ByteBuf<'a>> {
 
 impl UtPex<ByteBufOwned> {
     pub fn from_addrs(
-        addrs_live: impl Iterator<Item = SocketAddr> + Clone,
+        live: impl Iterator<Item = PexPeerInfo> + Clone,
         addrs_closed: impl Iterator<Item = SocketAddr> + Clone,
     ) -> Self {
         fn split(
@@ -156,15 +162,25 @@ impl UtPex<ByteBufOwned> {
             )
         }
 
-        let (added, added6) = split(addrs_live);
+        let (added, added6) = split(live.clone().map(|p| p.addr));
+        let flags = |v6: bool| {
+            CompactListInBufferOwned::new_from_iter(
+                live.clone()
+                    .filter(move |p| p.addr.is_ipv6() == v6)
+                    .map(|p| Flags(p.flags)),
+            )
+        };
+        let added_f = added.is_some().then(|| flags(false));
+        let added6_f = added6.is_some().then(|| flags(true));
         let (dropped, dropped6) = split(addrs_closed);
 
         Self {
             added,
+            added_f,
             added6,
+            added6_f,
             dropped,
             dropped6,
-            ..Default::default()
         }
     }
 }
@@ -216,7 +232,13 @@ mod tests {
             .unwrap();
 
         let addrs = [a1, aa1, a2, aa2];
-        let pex = UtPex::from_addrs(addrs.iter().copied(), addrs.iter().copied());
+        let pex = UtPex::from_addrs(
+            addrs.iter().map(|addr| PexPeerInfo {
+                flags: PexPeerInfo::SUPPORTS_HOLEPUNCH,
+                addr: *addr,
+            }),
+            addrs.iter().copied(),
+        );
         let pex = pex.as_borrowed();
         let mut bytes = Vec::new();
         bencode_serialize_to_writer(&pex, &mut bytes).unwrap();

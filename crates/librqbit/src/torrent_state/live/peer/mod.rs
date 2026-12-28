@@ -17,7 +17,7 @@ use tracing::debug;
 
 use crate::peer_connection::WriterRequest;
 use crate::stream_connect::ConnectionKind;
-use crate::type_aliases::BF;
+use crate::type_aliases::{BF, PeerHandle};
 
 use super::PeerStates;
 
@@ -31,6 +31,10 @@ pub(crate) struct Peer {
     state: PeerState,
     pub stats: stats::atomic::PeerStats,
     pub outgoing_address: Option<SocketAddr>,
+    /// Who can tell the peer to connect to us (BEP 55), if connecting to it fails. Taken when asked.
+    pub holepunch_relay: Option<PeerHandle>,
+    /// The peer was told to connect to us at the same time as we connect to it.
+    pub punching: bool,
 }
 
 impl Peer {
@@ -50,6 +54,8 @@ impl Peer {
             state,
             stats: Default::default(),
             outgoing_address: None,
+            holepunch_relay: None,
+            punching: false,
         }
     }
 
@@ -57,6 +63,8 @@ impl Peer {
         Self {
             addr,
             outgoing_address: Some(addr),
+            holepunch_relay: None,
+            punching: false,
             stats: Default::default(),
             state: Default::default(),
         }
@@ -203,22 +211,32 @@ impl Peer {
 
     pub fn incoming_connection(
         &mut self,
+        my_id: Id20,
         peer_id: Id20,
         tx: PeerTx,
         counters: &PeerStates,
         connection_kind: ConnectionKind,
     ) -> Result<(), IncomingConnectionResult> {
-        if matches!(&self.state, PeerState::Connecting(..) | PeerState::Live(..)) {
+        // Both sides connect when a hole is punched, and both must keep the same connection: the
+        // one made by the side with the lower id.
+        let replaces_ours = self.punching
+            && matches!(&self.state, PeerState::Connecting(..))
+            && peer_id.0 < my_id.0;
+        if !replaces_ours && matches!(&self.state, PeerState::Connecting(..) | PeerState::Live(..))
+        {
             return Err(IncomingConnectionResult::AlreadyActive);
         }
         match self.take_state(counters) {
-            PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {
+            PeerState::Queued
+            | PeerState::Dead
+            | PeerState::NotNeeded
+            | PeerState::Connecting(..) => {
                 self.set_state(
                     PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind)),
                     counters,
                 );
             }
-            PeerState::Connecting(..) | PeerState::Live(..) => unreachable!(),
+            PeerState::Live(..) => unreachable!(),
         }
         Ok(())
     }
@@ -280,7 +298,8 @@ pub(crate) struct LivePeerState {
     // Unchokes since the last chunk that made us send requests again.
     fruitless_unchokes: u32,
 
-    last_request: Option<Instant>,
+    // Since when it could have answered: the first request, or the last chunk that came.
+    owes_since: Instant,
 
     request_slots_changed: Arc<Notify>,
 
@@ -293,6 +312,8 @@ pub(crate) struct LivePeerState {
     pub upload_requests: HashSet<ChunkInfo>,
     /// The connection is RC4-encrypted (MSE/PE).
     pub encrypted: bool,
+    /// Supports ut_holepunch.
+    pub holepunch: bool,
 }
 
 impl LivePeerState {
@@ -311,12 +332,13 @@ impl LivePeerState {
             inflight_requests: Default::default(),
             late_cancelled_request_tolerance: 0,
             fruitless_unchokes: 0,
-            last_request: None,
+            owes_since: Instant::now(),
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
             upload_requests: Default::default(),
             encrypted: false,
+            holepunch: false,
         }
     }
 
@@ -334,18 +356,20 @@ impl LivePeerState {
 
     /// Has requests that it had `time` to answer.
     pub fn owes_data(&self, time: Duration) -> bool {
-        !self.inflight_requests.is_empty()
-            && self.last_request.is_some_and(|at| at.elapsed() >= time)
+        !self.inflight_requests.is_empty() && self.owes_since.elapsed() >= time
     }
 
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
-        self.last_request = Some(Instant::now());
+        if self.inflight_requests.is_empty() {
+            self.owes_since = Instant::now();
+        }
         self.inflight_requests.insert(chunk)
     }
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
         if self.inflight_requests.remove(chunk) {
             self.fruitless_unchokes = 0;
+            self.owes_since = Instant::now();
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }
@@ -370,7 +394,7 @@ impl LivePeerState {
         if self.fruitless_unchokes > MAX_FRUITLESS_UNCHOKES {
             return false;
         }
-        self.last_request = Some(Instant::now());
+        self.owes_since = Instant::now();
         let mut chunks: Vec<_> = self.inflight_requests.iter().collect();
         chunks.sort_unstable_by_key(|c| (c.piece_index.get(), c.offset));
         for c in chunks {

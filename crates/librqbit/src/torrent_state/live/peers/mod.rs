@@ -213,7 +213,13 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         peers
             .with_peer_mut(addr, "test", |peer| {
-                peer.incoming_connection(Id20::default(), tx, peers, ConnectionKind::Tcp)
+                peer.incoming_connection(
+                    Id20::default(),
+                    Id20::default(),
+                    tx,
+                    peers,
+                    ConnectionKind::Tcp,
+                )
             })
             .unwrap()
             .unwrap();

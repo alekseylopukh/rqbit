@@ -20,7 +20,7 @@ use peer_binary_protocol::{
     Handshake, MAX_MSG_LEN, Message,
     extended::{
         ExtendedMessage, PeerExtendedMessageIds, handshake::ExtendedHandshake,
-        ut_metadata::UtMetadata, ut_pex::UtPex,
+        ut_holepunch::UtHolepunch, ut_metadata::UtMetadata, ut_pex::UtPex,
     },
     serialize_piece_preamble,
 };
@@ -71,6 +71,7 @@ pub enum WriterRequest {
     Message(Message<'static>),
     UtMetadata(UtMetadata<ByteBufOwned>),
     UtPex(UtPex<ByteBufOwned>),
+    UtHolepunch(UtHolepunch),
     ReadChunkRequest(ChunkInfo),
     Disconnect(anyhow::Result<()>),
 }
@@ -102,6 +103,8 @@ pub(crate) struct PeerConnection<H> {
     options: PeerConnectionOptions,
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
+    /// Set for hole punching: the other side opens the way for uTP only.
+    pub utp_only: bool,
 }
 
 #[cfg(not(feature = "miri"))]
@@ -153,6 +156,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             spawner,
             options: options.unwrap_or_default(),
             connector,
+            utp_only: false,
         }
     }
 
@@ -239,7 +243,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         let (ckind, read, write) = with_timeout(
             "connecting",
             connect_timeout,
-            self.connector.connect(self.addr),
+            self.connector.connect(self.addr, self.utp_only),
         )
         .await?;
 
@@ -256,7 +260,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         let (ckind, read, write) = with_timeout(
                             "connecting",
                             connect_timeout,
-                            self.connector.connect(self.addr),
+                            self.connector.connect(self.addr, self.utp_only),
                         )
                         .await?;
                         (ckind, read, write, false)
@@ -433,6 +437,10 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     WriterRequest::Message(msg) => msg.serialize(&mut *write_buf, ext_msg_ids)?,
                     WriterRequest::UtMetadata(utm) => {
                         Message::Extended(ExtendedMessage::UtMetadata(utm.as_borrowed()))
+                            .serialize(&mut *write_buf, ext_msg_ids)?
+                    }
+                    WriterRequest::UtHolepunch(m) => {
+                        Message::Extended(ExtendedMessage::UtHolepunch(m))
                             .serialize(&mut *write_buf, ext_msg_ids)?
                     }
                     WriterRequest::UtPex(ut_pex) => {

@@ -47,6 +47,8 @@ pub struct InflightPiece {
     /// Set once a helper joined, even if it left again: the piece's chunks may
     /// come from several peers.
     pub shared: bool,
+    /// How many times a new owner started it from nothing.
+    pub restarts: u32,
 }
 
 impl InflightPiece {
@@ -262,6 +264,7 @@ impl PieceTracker {
                 peer,
                 helpers: Vec::new(),
                 shared: false,
+                restarts: 0,
                 started: Instant::now(),
             },
         );
@@ -292,7 +295,11 @@ impl PieceTracker {
             .filter(|(_, info)| !info.is_downloaded_by(req.peer))
             .filter(|(p, _)| (req.peer_has_piece)(**p))
             .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
-            .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
+            .filter(|(p, _, elapsed)| {
+                // More time after every restart, or a slow line would never finish it.
+                let restarts = self.inflight[p].restarts.min(16);
+                *elapsed >= min_elapsed * (1 << restarts)
+            })
             .max_by_key(|(_, _, elapsed)| *elapsed)?;
 
         // Check can_steal (e.g., per_piece_lock)
@@ -311,6 +318,7 @@ impl PieceTracker {
         let info = self.inflight.get_mut(&piece)?;
         // The old owner's chunks are kept.
         info.shared |= !alone;
+        info.restarts += u32::from(alone);
         info.peer = req.peer;
         info.helpers.retain(|h| *h != req.peer);
         info.started = Instant::now();
@@ -392,10 +400,20 @@ impl PieceTracker {
         count
     }
 
-    /// A peer choked us: it stops helping, and leaves the pieces that a helper can take over.
+    /// A peer choked us: it stops helping, and leaves the pieces that a helper can take over. Those
+    /// that can't have helpers are queued again, nobody else could join them.
     /// Returns the pieces it no longer downloads.
     pub fn release_shared_pieces_of(&mut self, peer: PeerHandle) -> Vec<ValidPieceIndex> {
-        let mut released = Vec::new();
+        let mut released: Vec<_> = self
+            .inflight
+            .iter()
+            .filter(|(p, info)| info.peer == peer && self.no_helpers.contains(p))
+            .map(|(p, _)| *p)
+            .collect();
+        for piece in &released {
+            self.inflight.remove(piece);
+            self.chunks.mark_piece_broken_if_not_have(*piece);
+        }
         for (piece, info) in &mut self.inflight {
             if info.peer == peer && !info.helpers.is_empty() {
                 info.peer = info.helpers.remove(0);
@@ -1196,6 +1214,14 @@ mod tests {
         // nobody to leave it to
         assert!(tracker.release_shared_pieces_of(peer(2)).is_empty());
         assert_eq!(tracker.get_inflight(index(0)).unwrap().peer, peer(2));
+
+        // nobody can join it: queued again
+        tracker.take_inflight(index(0));
+        tracker.mark_shared_piece_hash_failed(index(0));
+        acquire(&mut tracker, peer(1), &[0], &file_infos);
+        assert_eq!(tracker.release_shared_pieces_of(peer(1)), [index(0)]);
+        let r = acquire(&mut tracker, peer(2), &[0], &file_infos);
+        assert!(matches!(r, AcquireResult::Reserved(p) if p == index(0)));
     }
 
     #[test]

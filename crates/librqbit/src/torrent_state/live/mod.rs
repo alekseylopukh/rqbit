@@ -68,12 +68,13 @@ use librqbit_core::{
 };
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use peer_binary_protocol::{
-    Handshake, Message, Piece, Request,
+    Handshake, MY_EXTENDED_UT_HOLEPUNCH, Message, Piece, Request,
     extended::{
         self, ExtendedMessage,
         handshake::ExtendedHandshake,
+        ut_holepunch::{HolepunchKind, UtHolepunch},
         ut_metadata::{UtMetadata, UtMetadataData},
-        ut_pex::UtPex,
+        ut_pex::{PexPeerInfo, UtPex},
     },
 };
 use tokio::sync::{
@@ -92,7 +93,7 @@ use crate::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
     piece_tracker::{AcquireRequest, AcquireResult, MAX_HELPERS, PieceTracker},
-    session::CheckedIncomingConnection,
+    session::{CheckedIncomingConnection, Session},
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
@@ -390,6 +391,7 @@ impl TorrentStateLive {
             Entry::Occupied(mut occ) => {
                 let peer = occ.get_mut();
                 if let Err(e) = peer.incoming_connection(
+                    self.shared.peer_id,
                     checked_peer.handshake.peer_id,
                     tx.clone(),
                     &self.peers,
@@ -497,6 +499,7 @@ impl TorrentStateLive {
         let handler = PeerHandler {
             addr: checked_peer.addr,
             incoming: true,
+            punch: false,
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
             state: self.clone(),
@@ -550,17 +553,22 @@ impl TorrentStateLive {
         self: Arc<Self>,
         addr: SocketAddr,
         permit: OwnedSemaphorePermit,
+        punch: bool,
     ) -> crate::Result<()> {
         let state = self;
         let (rx, tx) = state.peers.mark_peer_connecting(addr)?;
         let counters = state
             .peers
-            .with_peer(addr, |p| p.stats.counters.clone())
+            .with_peer_mut(addr, "start connecting", |p| {
+                p.punching = punch;
+                p.stats.counters.clone()
+            })
             .ok_or(Error::BugPeerNotFound)?;
 
         let handler = PeerHandler {
             addr,
             incoming: false,
+            punch,
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
             state: state.clone(),
@@ -577,7 +585,7 @@ impl TorrentStateLive {
             read_write_timeout: state.shared.options.peer_read_write_timeout,
             ..Default::default()
         };
-        let peer_connection = PeerConnection::new(
+        let mut peer_connection = PeerConnection::new(
             addr,
             state.shared.info_hash,
             state.shared.peer_id,
@@ -586,6 +594,7 @@ impl TorrentStateLive {
             state.shared.spawner.clone(),
             state.shared.connector.clone(),
         );
+        peer_connection.utp_only = punch;
         let requester = aframe!(
             handler
                 .task_peer_chunk_requester()
@@ -620,6 +629,81 @@ impl TorrentStateLive {
         Ok(())
     }
 
+    fn may_connect_to(session: &Session, addr: SocketAddr) -> bool {
+        if session.ipv4_only && addr.is_ipv6() {
+            debug!(?addr, "skipping ipv6 peer (ipv4_only=true)");
+            return false;
+        }
+
+        if addr.port() == 0 {
+            debug!(?addr, "skipping peer with port 0");
+            return false;
+        }
+
+        if session.blocklist.has(addr.ip()) {
+            session
+                .stats
+                .counters
+                .blocked_outgoing
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(?addr, "blocked outgoing connection (by the blacklist)");
+            return false;
+        }
+
+        if session
+            .allowlist
+            .as_ref()
+            .is_some_and(|l| !l.has(addr.ip()))
+        {
+            session
+                .stats
+                .counters
+                .blocked_outgoing
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(?addr, "blocked outgoing connection (by the allowlist)");
+            return false;
+        }
+
+        true
+    }
+
+    /// A relay says that this peer connects to us now: connect to it at the same time, so that
+    /// the routers on both sides let the other's packets in.
+    fn punch(self: &Arc<Self>, addr: SocketAddr) {
+        let Some(session) = self.shared.session.upgrade() else {
+            return;
+        };
+        if !Self::may_connect_to(&session, addr)
+            || (self.shared.options.disable_upload() && self.is_finished_and_no_active_streams())
+        {
+            return;
+        }
+        // Later is of no use: the peer connects now.
+        let Ok(permit) = self.peer_semaphore.clone().try_acquire_owned() else {
+            debug!(?addr, "no free slot to punch a hole");
+            return;
+        };
+        self.peers.add_if_not_seen(addr);
+        let idle = self
+            .peers
+            .with_peer_mut(addr, "punch", |p| match p.get_state() {
+                PeerState::Queued => true,
+                PeerState::Dead => {
+                    p.set_state(PeerState::Queued, &self.peers);
+                    true
+                }
+                PeerState::Connecting(_) | PeerState::Live(_) | PeerState::NotNeeded => false,
+            });
+        if idle != Some(true) {
+            return;
+        }
+        self.spawn(
+            debug_span!(parent: self.shared.span.clone(), "punch_peer", peer = ?addr),
+            format!("[{}][addr={addr}]punch_peer", self.shared.id),
+            aframe!(self.clone().task_manage_outgoing_peer(addr, permit, true)),
+        );
+    }
+
     async fn task_peer_adder(
         self: Arc<Self>,
         mut peer_queue_rx: UnboundedReceiver<SocketAddr>,
@@ -639,37 +723,7 @@ impl TorrentStateLive {
                 .upgrade()
                 .ok_or(Error::SessionDestroyed)?;
 
-            if session.ipv4_only && addr.is_ipv6() {
-                debug!(?addr, "skipping ipv6 peer (ipv4_only=true)");
-                continue;
-            }
-
-            if addr.port() == 0 {
-                debug!(?addr, "skipping peer with port 0");
-                continue;
-            }
-
-            if session.blocklist.has(addr.ip()) {
-                session
-                    .stats
-                    .counters
-                    .blocked_outgoing
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(?addr, "blocked outgoing connection (by the blacklist)");
-                continue;
-            }
-
-            if session
-                .allowlist
-                .as_ref()
-                .is_some_and(|l| !l.has(addr.ip()))
-            {
-                session
-                    .stats
-                    .counters
-                    .blocked_outgoing
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(?addr, "blocked outgoing connection (by the allowlist)");
+            if !Self::may_connect_to(&session, addr) {
                 continue;
             }
 
@@ -677,7 +731,7 @@ impl TorrentStateLive {
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),
                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
-                aframe!(state.clone().task_manage_outgoing_peer(addr, permit)),
+                aframe!(state.clone().task_manage_outgoing_peer(addr, permit, false)),
             );
         }
     }
@@ -954,7 +1008,7 @@ impl TorrentStateLive {
         let mut peer_view_of_live_peers = HashSet::new();
 
         // Wait 10 seconds before sending the first message to assure that peer will stay with us
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(if cfg!(test) { 1 } else { 10 })).await;
 
         let mut interval = tokio::time::interval(PEX_MESSAGE_INTERVAL);
 
@@ -1006,8 +1060,22 @@ impl TorrentStateLive {
             // and addrs_closed_to_sent are only filtered addresses from sent_peers_live
 
             if !connected.is_empty() || !dropped.is_empty() {
+                let connected_info: Vec<_> = connected
+                    .iter()
+                    .map(|addr| {
+                        let holepunch = self.peers.with_live(*addr, |l| l.holepunch);
+                        PexPeerInfo {
+                            addr: *addr,
+                            flags: if holepunch == Some(true) {
+                                PexPeerInfo::SUPPORTS_UTP | PexPeerInfo::SUPPORTS_HOLEPUNCH
+                            } else {
+                                0
+                            },
+                        }
+                    })
+                    .collect();
                 let pex_msg = extended::ut_pex::UtPex::from_addrs(
-                    connected.iter().copied(),
+                    connected_info.iter().copied(),
                     dropped.iter().copied(),
                 );
                 if tx.send(WriterRequest::UtPex(pex_msg)).is_err() {
@@ -1057,6 +1125,8 @@ struct PeerHandler {
 
     addr: SocketAddr,
     incoming: bool,
+    // Connecting at the same time as the peer connects to us, see Peer::incoming_connection.
+    punch: bool,
     tx: PeerTx,
 
     first_message_received: AtomicBool,
@@ -1175,6 +1245,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                     self.on_pex_message(pex);
                 }
             }
+            Message::Extended(ExtendedMessage::UtHolepunch(m)) => self.on_holepunch_message(m),
             message => {
                 warn!(
                     id = self.state.shared.id,
@@ -1196,6 +1267,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
         self.state.set_peer_live(self.addr, handshake, ckind);
+        if self.punch && !self.is_current() {
+            anyhow::bail!("the peer's own connection to us came first");
+        }
         Ok(())
     }
 
@@ -1235,6 +1309,14 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 .peers
                 .with_live_mut(self.addr, "update peer client name", |live| {
                     live.client_name = Some(client_name);
+                });
+        }
+
+        if self.can_punch() && hs.m.ut_holepunch.is_some_and(|id| id != 0) {
+            self.state
+                .peers
+                .with_live_mut(self.addr, "supports holepunch", |live| {
+                    live.holepunch = true;
                 });
         }
 
@@ -1312,6 +1394,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         {
             handshake.metadata_size = Some(len);
         }
+        if self.can_punch() {
+            handshake.m.ut_holepunch = Some(MY_EXTENDED_UT_HOLEPUNCH);
+        }
 
         Ok(())
     }
@@ -1322,6 +1407,67 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 }
 
 impl PeerHandler {
+    fn can_punch(&self) -> bool {
+        self.state.shared.connector.can_punch() && !self.state.metadata.info.info().private
+    }
+
+    /// Whether the peer's state is that of this connection.
+    fn is_current(&self) -> bool {
+        self.state
+            .peers
+            .with_peer(self.addr, |p| match p.get_state() {
+                PeerState::Connecting(tx) => tx.same_channel(&self.tx),
+                PeerState::Live(l) => l.tx.same_channel(&self.tx),
+                _ => false,
+            })
+            .unwrap_or(false)
+    }
+
+    fn on_holepunch_message(&self, m: UtHolepunch) {
+        let peers = &self.state.peers;
+        // Also when we didn't offer it: then the flag is never set.
+        if peers.with_live(self.addr, |l| l.holepunch) != Some(true) {
+            return;
+        }
+        match m.kind {
+            HolepunchKind::Rendezvous => {
+                let target = (m.addr != self.addr)
+                    .then(|| peers.with_live(m.addr, |l| (l.holepunch, l.tx.clone())))
+                    .flatten();
+                let send = |tx: &PeerTx, kind, addr| {
+                    let _ = tx.send(WriterRequest::UtHolepunch(UtHolepunch { kind, addr }));
+                };
+                match target {
+                    Some((true, tx)) => {
+                        // An incoming TCP connection doesn't come from the port the peer listens on.
+                        let from = peers
+                            .with_peer(self.addr, |p| match p.get_live()?.connection_kind {
+                                ConnectionKind::Utp => None,
+                                _ => p.outgoing_address,
+                            })
+                            .flatten()
+                            .filter(|a| a.ip() == self.addr.ip())
+                            .unwrap_or(self.addr);
+                        send(&tx, HolepunchKind::Connect, from);
+                        send(&self.tx, HolepunchKind::Connect, m.addr);
+                    }
+                    Some((false, _)) => {
+                        let e = HolepunchKind::Error(HolepunchKind::ERR_NO_SUPPORT);
+                        send(&self.tx, e, m.addr);
+                    }
+                    None => {
+                        let e = HolepunchKind::Error(HolepunchKind::ERR_NOT_CONNECTED);
+                        send(&self.tx, e, m.addr);
+                    }
+                }
+            }
+            HolepunchKind::Connect => self.state.punch(m.addr),
+            HolepunchKind::Error(code) => {
+                debug!(peer = ?m.addr, code, "relay can't help to punch a hole");
+            }
+        }
+    }
+
     fn on_peer_died(self, error: Option<crate::Error>) -> crate::Result<()> {
         let peers = &self.state.peers;
         let handle = self.addr;
@@ -1337,10 +1483,34 @@ impl PeerHandler {
                 return Ok(());
             }
         };
+        // The peer's own connection took the place of ours, and may be gone again already.
+        if self.punch
+            && match pe.value().get_state() {
+                PeerState::Connecting(tx) => !tx.same_channel(&self.tx),
+                PeerState::Live(l) => !l.tx.same_channel(&self.tx),
+                PeerState::Queued | PeerState::Dead => true,
+                PeerState::NotNeeded => false,
+            }
+        {
+            return Ok(());
+        }
         let prev = pe.value_mut().take_state(peers);
+        let mut relay = None;
 
         match prev {
-            PeerState::Connecting(_) => {}
+            PeerState::Connecting(_) => {
+                if matches!(
+                    error,
+                    Some(
+                        Error::Connect { .. }
+                            | Error::TcpConnect(_)
+                            | Error::UtpConnect(_)
+                            | Error::Timeout("connecting")
+                    )
+                ) {
+                    relay = pe.value_mut().holepunch_relay.take();
+                }
+            }
             PeerState::Live(live) => {
                 let mut g = self.state.lock_write("mark_chunk_requests_canceled");
 
@@ -1420,6 +1590,18 @@ impl PeerHandler {
 
         // Prevent deadlocks.
         drop(pe);
+
+        if let Some(relay) = relay {
+            peers.with_live(relay, |live| {
+                if live.holepunch {
+                    debug!(peer = ?handle, ?relay, "asking for a hole to be punched");
+                    let _ = live.tx.send(WriterRequest::UtHolepunch(UtHolepunch {
+                        kind: HolepunchKind::Rendezvous,
+                        addr: handle,
+                    }));
+                }
+            });
+        }
 
         if let Some(dur) = backoff {
             if cfg!(feature = "_disable_reconnect_test") {
@@ -1589,11 +1771,15 @@ impl PeerHandler {
             );
         }
 
-        self.state
+        let new = self
+            .state
             .peers
             .with_live_mut(self.addr, "add_upload_request", |live| {
                 live.upload_requests.insert(chunk_info)
             });
+        if new != Some(true) {
+            return Ok(());
+        }
         self.state
             .ratelimit_upload_tx
             .send((self.addr, self.tx.clone(), chunk_info))?;
@@ -1778,18 +1964,21 @@ impl PeerHandler {
             let n = chunks.len();
             chunks.rotate_left(n * slot / (MAX_HELPERS + 1));
 
+            // None: the piece is done or taken over, the rest is not ours to fetch.
+            let still_needed = |chunk: &ChunkInfo| -> crate::Result<Option<bool>> {
+                let g = self.state.lock_read("chunk_needed");
+                let pieces = g.get_pieces()?;
+                Ok(pieces
+                    .get_inflight(next)
+                    .filter(|i| i.is_downloaded_by(self.addr))
+                    .map(|_| !pieces.chunks().is_chunk_downloaded(chunk)))
+            };
+
             for chunk in chunks {
-                {
-                    let g = self.state.lock_read("chunk_needed");
-                    let pieces = g.get_pieces()?;
-                    match pieces.get_inflight(next) {
-                        Some(i) if i.is_downloaded_by(self.addr) => {}
-                        // Done, or taken over: the rest is not ours to fetch.
-                        _ => break,
-                    }
-                    if pieces.chunks().is_chunk_downloaded(&chunk) {
-                        continue;
-                    }
+                match still_needed(&chunk)? {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => break,
                 }
                 let request = Request {
                     index: next.get(),
@@ -1812,6 +2001,13 @@ impl PeerHandler {
                 }
 
                 aframe!(self.wait_for_request_slot()).await;
+
+                // The waits above may have been long.
+                match still_needed(&chunk)? {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => break,
+                }
 
                 match self
                     .state
@@ -2210,6 +2406,11 @@ impl PeerHandler {
     }
 
     fn on_pex_message(&self, msg: UtPex<ByteBuf<'_>>) {
+        let relays = self
+            .state
+            .peers
+            .with_live(self.addr, |l| l.holepunch)
+            .unwrap_or(false);
         msg.dropped_peers()
             .chain(msg.added_peers())
             .for_each(|peer| {
@@ -2225,6 +2426,13 @@ impl PeerHandler {
                         error
                     })
                     .ok();
+                if relays && peer.flags & PexPeerInfo::SUPPORTS_HOLEPUNCH != 0 {
+                    self.state
+                        .peers
+                        .with_peer_mut(peer.addr, "holepunch_relay", |p| {
+                            p.holepunch_relay = Some(self.addr);
+                        });
+                }
             });
     }
 

@@ -3,6 +3,7 @@ mod e2e_another_local_client;
 mod e2e_choke;
 mod e2e_encryption;
 mod e2e_have;
+mod e2e_holepunch;
 mod e2e_padded_files;
 mod e2e_pause_bitv;
 mod e2e_stream;

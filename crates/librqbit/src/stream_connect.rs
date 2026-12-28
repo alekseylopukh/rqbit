@@ -137,6 +137,9 @@ pub(crate) struct StreamConnector {
     ipv4_only: bool,
     /// [`crate::EncryptionPolicy`] of the peer connections made and accepted from now on.
     encryption: std::sync::atomic::AtomicU8,
+    /// Stands for a peer behind a NAT: only a punched connection gets through.
+    #[cfg(test)]
+    pub only_punched: std::sync::OnceLock<SocketAddr>,
 }
 
 impl StreamConnector {
@@ -163,7 +166,13 @@ impl StreamConnector {
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
             encryption: Default::default(),
+            #[cfg(test)]
+            only_punched: Default::default(),
         })
+    }
+
+    pub fn can_punch(&self) -> bool {
+        self.utp_socket.is_some() && self.proxy_config.is_none()
     }
 
     pub fn encryption(&self) -> crate::EncryptionPolicy {
@@ -224,7 +233,13 @@ impl StreamConnector {
     pub async fn connect(
         &self,
         addr: SocketAddr,
+        utp_only: bool,
     ) -> Result<(ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
+        #[cfg(test)]
+        if !utp_only && self.only_punched.get() == Some(&addr) {
+            return Err(Error::Timeout("connecting"));
+        }
+
         if addr.port() == 0 {
             return Err(Error::Anyhow(anyhow::anyhow!(
                 "invalid peer address (port 0): {}",
@@ -253,8 +268,9 @@ impl StreamConnector {
 
         // Try to connect over TCP first. If in 1 second we haven't connected, try uTP also (if configured).
         // Whoever connects first wins.
+        let enable_tcp = self.enable_tcp && !utp_only;
         let tcp_connect = async {
-            if !self.enable_tcp {
+            if !enable_tcp {
                 return Ok(None);
             }
             let conn = self.tcp_connect(addr).await?;
@@ -271,7 +287,7 @@ impl StreamConnector {
             };
 
             // Give TCP priority as it's more mature and simpler.
-            if self.enable_tcp {
+            if enable_tcp {
                 // wait until either 1 second has passed or TCP failed.
                 tokio::select! {
                     _ = tcp_failed_notify.notified() => {},

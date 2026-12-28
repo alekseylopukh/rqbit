@@ -3,6 +3,7 @@ pub mod stats;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
+use std::time::{Duration, Instant};
 
 use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
@@ -16,7 +17,7 @@ use tracing::debug;
 
 use crate::peer_connection::WriterRequest;
 use crate::stream_connect::ConnectionKind;
-use crate::type_aliases::BF;
+use crate::type_aliases::{BF, PeerHandle};
 
 use super::PeerStates;
 
@@ -30,6 +31,11 @@ pub(crate) struct Peer {
     state: PeerState,
     pub stats: stats::atomic::PeerStats,
     pub outgoing_address: Option<SocketAddr>,
+    /// Who can tell the peer to connect to us (BEP 55), if connecting to it fails. Taken when asked.
+    pub holepunch_relay: Option<PeerHandle>,
+    /// The peer was told to connect to us at the same time as we connect to it.
+    pub punching: bool,
+    pub last_punch: Option<Instant>,
 }
 
 impl Peer {
@@ -49,6 +55,9 @@ impl Peer {
             state,
             stats: Default::default(),
             outgoing_address: None,
+            holepunch_relay: None,
+            punching: false,
+            last_punch: None,
         }
     }
 
@@ -56,6 +65,9 @@ impl Peer {
         Self {
             addr,
             outgoing_address: Some(addr),
+            holepunch_relay: None,
+            punching: false,
+            last_punch: None,
             stats: Default::default(),
             state: Default::default(),
         }
@@ -88,6 +100,7 @@ impl Peer {
 }
 
 #[derive(Debug, Default)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PeerState {
     #[default]
     // Will be tried to be connected as soon as possible.
@@ -202,22 +215,32 @@ impl Peer {
 
     pub fn incoming_connection(
         &mut self,
+        my_id: Id20,
         peer_id: Id20,
         tx: PeerTx,
         counters: &PeerStates,
         connection_kind: ConnectionKind,
     ) -> Result<(), IncomingConnectionResult> {
-        if matches!(&self.state, PeerState::Connecting(..) | PeerState::Live(..)) {
+        // Both sides connect when a hole is punched, and both must keep the same connection: the
+        // one made by the side with the lower id.
+        let replaces_ours = self.punching
+            && matches!(&self.state, PeerState::Connecting(..))
+            && peer_id.0 < my_id.0;
+        if !replaces_ours && matches!(&self.state, PeerState::Connecting(..) | PeerState::Live(..))
+        {
             return Err(IncomingConnectionResult::AlreadyActive);
         }
         match self.take_state(counters) {
-            PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {
+            PeerState::Queued
+            | PeerState::Dead
+            | PeerState::NotNeeded
+            | PeerState::Connecting(..) => {
                 self.set_state(
                     PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind)),
                     counters,
                 );
             }
-            PeerState::Connecting(..) | PeerState::Live(..) => unreachable!(),
+            PeerState::Live(..) => unreachable!(),
         }
         Ok(())
     }
@@ -248,6 +271,29 @@ impl Peer {
     }
 }
 
+const MAX_FRUITLESS_UNCHOKES: u32 = 16;
+
+/// So many in 10 seconds.
+#[derive(Debug, Default)]
+pub(crate) struct Quota {
+    since: Option<Instant>,
+    used: u32,
+}
+
+impl Quota {
+    pub fn take(&mut self, max: u32) -> bool {
+        if self
+            .since
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+        {
+            self.since = Some(Instant::now());
+            self.used = 0;
+        }
+        self.used += 1;
+        self.used <= max
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
     #[allow(dead_code)]
@@ -274,12 +320,27 @@ pub(crate) struct LivePeerState {
     // canceled chunk, so a peer is not disconnected for racing our cancel messages.
     late_cancelled_request_tolerance: u32,
 
+    // Unchokes since the last chunk that made us send requests again.
+    fruitless_unchokes: u32,
+
+    // Since when it could have answered: the first request, or the last chunk that came.
+    owes_since: Instant,
+
     request_slots_changed: Arc<Notify>,
 
     // The main channel to send requests to peer.
     pub tx: PeerTx,
 
     pub connection_kind: ConnectionKind,
+
+    // What the peer asked for and we have not started to send. A cancel takes it out.
+    pub upload_requests: HashSet<ChunkInfo>,
+    /// The connection is RC4-encrypted (MSE/PE).
+    pub encrypted: bool,
+    /// Supports ut_holepunch.
+    pub holepunch: bool,
+    /// Its requests to tell another peer to connect to it.
+    pub rendezvous: Quota,
 }
 
 impl LivePeerState {
@@ -297,9 +358,15 @@ impl LivePeerState {
             seeder: false,
             inflight_requests: Default::default(),
             late_cancelled_request_tolerance: 0,
+            fruitless_unchokes: 0,
+            owes_since: Instant::now(),
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
+            upload_requests: Default::default(),
+            encrypted: false,
+            holepunch: false,
+            rendezvous: Default::default(),
         }
     }
 
@@ -315,12 +382,22 @@ impl LivePeerState {
         self.inflight_requests.len()
     }
 
+    /// Has requests that it had `time` to answer.
+    pub fn owes_data(&self, time: Duration) -> bool {
+        !self.inflight_requests.is_empty() && self.owes_since.elapsed() >= time
+    }
+
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
+        if self.inflight_requests.is_empty() {
+            self.owes_since = Instant::now();
+        }
         self.inflight_requests.insert(chunk)
     }
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
         if self.inflight_requests.remove(chunk) {
+            self.fruitless_unchokes = 0;
+            self.owes_since = Instant::now();
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }
@@ -332,6 +409,47 @@ impl LivePeerState {
             RemoveInflightRequestResult::LateCanceled
         } else {
             RemoveInflightRequestResult::Unexpected
+        }
+    }
+
+    /// A peer forgets our requests when it chokes us (BEP 3). False for a peer that keeps
+    /// choking and unchoking without sending anything.
+    pub fn resend_inflight_requests(&mut self) -> bool {
+        if self.inflight_requests.is_empty() {
+            return true;
+        }
+        self.fruitless_unchokes += 1;
+        if self.fruitless_unchokes > MAX_FRUITLESS_UNCHOKES {
+            return false;
+        }
+        self.owes_since = Instant::now();
+        let mut chunks: Vec<_> = self.inflight_requests.iter().collect();
+        chunks.sort_unstable_by_key(|c| (c.piece_index.get(), c.offset));
+        for c in chunks {
+            let _ = self
+                .tx
+                .send(WriterRequest::Message(Message::Request(Request {
+                    index: c.piece_index.get(),
+                    begin: c.offset,
+                    length: c.size,
+                })));
+            // a peer that did keep them sends these twice
+            self.late_cancelled_request_tolerance += 1;
+        }
+        true
+    }
+
+    pub fn cancel_inflight_request(&mut self, chunk: &ChunkInfo) {
+        if self.inflight_requests.remove(chunk) {
+            let _ = self
+                .tx
+                .send(WriterRequest::Message(Message::Cancel(Request {
+                    index: chunk.piece_index.get(),
+                    begin: chunk.offset,
+                    length: chunk.size,
+                })));
+            self.late_cancelled_request_tolerance += 1;
+            self.request_slots_changed.notify_waiters();
         }
     }
 

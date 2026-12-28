@@ -14,6 +14,7 @@ members = [
     "crates/upnp",
     "crates/tracker_comms",
     "crates/upnp-serve",
+    "crates/utp",
     "desktop/src-tauri",
 ]
 
@@ -110,7 +111,7 @@ itertools = "0.15"
 leaky-bucket = "1.1"
 libc = "0.2"
 librqbit-dualstack-sockets = "0.7"
-librqbit-utp = "0.7"
+librqbit-utp = { path = "crates/utp", version = "0.7.0" }
 lru = "0.18"
 mdns-sd = "0.21"
 memchr = "2"
@@ -119,6 +120,7 @@ metrics-exporter-prometheus = { version = "0.18", default-features = false }
 mime_guess = { version = "2", default-features = false }
 network-interface = "2"
 nix = "0.30"
+num-bigint = "0.4"
 notify = "8"
 openssl = "0.10"
 parking_lot = "0.12"

@@ -4,7 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Error, Result, session::CheckedIncomingConnection, stream_connect::ConnectionKind};
+use crate::{
+    EncryptionPolicy, Error, Result, session::CheckedIncomingConnection,
+    stream_connect::ConnectionKind,
+};
 use buffers::{ByteBuf, ByteBufOwned};
 use futures::TryFutureExt;
 use librqbit_core::{
@@ -17,7 +20,7 @@ use peer_binary_protocol::{
     Handshake, MAX_MSG_LEN, Message,
     extended::{
         ExtendedMessage, PeerExtendedMessageIds, handshake::ExtendedHandshake,
-        ut_metadata::UtMetadata, ut_pex::UtPex,
+        ut_holepunch::UtHolepunch, ut_metadata::UtMetadata, ut_pex::UtPex,
     },
     serialize_piece_preamble,
 };
@@ -38,6 +41,8 @@ pub trait PeerConnectionHandler {
     fn should_send_bitfield(&self) -> bool;
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize>;
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()>;
+    /// After [`Self::on_handshake`], when the connection is RC4-encrypted (MSE/PE).
+    fn on_encrypted(&self) {}
     fn on_extended_handshake(
         &self,
         extended_handshake: &ExtendedHandshake<ByteBuf>,
@@ -55,6 +60,10 @@ pub trait PeerConnectionHandler {
     fn client_name_and_version(&self) -> &str {
         crate::client_name_and_version()
     }
+    /// Whether to keep a peer that has sent nothing for `silence`.
+    fn may_be_silent(&self, _silence: Duration, _read_timeout: Duration) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -62,6 +71,7 @@ pub enum WriterRequest {
     Message(Message<'static>),
     UtMetadata(UtMetadata<ByteBufOwned>),
     UtPex(UtPex<ByteBufOwned>),
+    UtHolepunch(UtHolepunch),
     ReadChunkRequest(ChunkInfo),
     Disconnect(anyhow::Result<()>),
 }
@@ -93,6 +103,8 @@ pub(crate) struct PeerConnection<H> {
     options: PeerConnectionOptions,
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
+    /// Set for hole punching: the other side opens the way for uTP only.
+    pub utp_only: bool,
 }
 
 #[cfg(not(feature = "miri"))]
@@ -144,6 +156,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             spawner,
             options: options.unwrap_or_default(),
             connector,
+            utp_only: false,
         }
     }
 
@@ -194,6 +207,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         self.handler
             .on_handshake(incoming.handshake, incoming.kind)
             .map_err(Error::Anyhow)?;
+        if incoming.encrypted {
+            self.handler.on_encrypted();
+        }
 
         self.manage_peer(ManagePeerArgs {
             handshake_supports_extended,
@@ -224,12 +240,35 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = with_timeout(
+        let (ckind, read, write) = with_timeout(
             "connecting",
             connect_timeout,
-            self.connector.connect(self.addr),
+            self.connector.connect(self.addr, self.utp_only),
         )
         .await?;
+
+        // Protocol encryption (MSE/PE): RC4 offered; preferred, a peer that can't is
+        // connected to again without it.
+        let policy = self.connector.encryption();
+        let (ckind, mut read, mut write, encrypted) = match policy {
+            EncryptionPolicy::Disabled => (ckind, read, write, false),
+            EncryptionPolicy::Prefer | EncryptionPolicy::Require => {
+                match crate::mse::initiate(read, write, self.info_hash, false, rwtimeout).await {
+                    Ok(n) => (ckind, n.reader, n.writer, n.encrypted),
+                    Err(e) if policy == EncryptionPolicy::Prefer => {
+                        debug!("encrypted handshake failed, connecting again without: {e:#}");
+                        let (ckind, read, write) = with_timeout(
+                            "connecting",
+                            connect_timeout,
+                            self.connector.connect(self.addr, self.utp_only),
+                        )
+                        .await?;
+                        (ckind, read, write, false)
+                    }
+                    Err(e) => return Err(Error::Anyhow(e.context("encryption required"))),
+                }
+            }
+        };
 
         async move {
             self.handler.on_connected(now.elapsed());
@@ -263,6 +302,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             }
 
             self.handler.on_handshake(h, ckind).map_err(Error::Anyhow)?;
+            if encrypted {
+                self.handler.on_encrypted();
+            }
 
             self.manage_peer(ManagePeerArgs {
                 handshake_supports_extended,
@@ -397,6 +439,10 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         Message::Extended(ExtendedMessage::UtMetadata(utm.as_borrowed()))
                             .serialize(&mut *write_buf, ext_msg_ids)?
                     }
+                    WriterRequest::UtHolepunch(m) => {
+                        Message::Extended(ExtendedMessage::UtHolepunch(m))
+                            .serialize(&mut *write_buf, ext_msg_ids)?
+                    }
                     WriterRequest::UtPex(ut_pex) => {
                         Message::Extended(ExtendedMessage::UtPex(ut_pex.as_borrowed()))
                             .serialize(&mut *write_buf, ext_msg_ids)?
@@ -477,7 +523,11 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
         let reader = async move {
             loop {
-                let message = read_buf.read_message(&mut read, rwtimeout).await?;
+                let message = read_buf
+                    .read_message(&mut read, rwtimeout, |silence| {
+                        self.handler.may_be_silent(silence, rwtimeout)
+                    })
+                    .await?;
                 trace!("received: {:?}", &message);
 
                 tokio::task::yield_now().await;

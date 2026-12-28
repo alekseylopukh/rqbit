@@ -7,10 +7,12 @@ use buffers::ByteBufT;
 use byteorder::WriteBytesExt;
 use serde_derive::Deserialize;
 use serde_derive::Serialize;
+use ut_holepunch::UtHolepunch;
 use ut_pex::UtPex;
 
 use crate::DoubleBufHelper;
 use crate::MSGID_EXTENDED;
+use crate::MY_EXTENDED_UT_HOLEPUNCH;
 use crate::MY_EXTENDED_UT_PEX;
 use crate::SerializeError;
 
@@ -19,6 +21,7 @@ use self::{handshake::ExtendedHandshake, ut_metadata::UtMetadata};
 use super::MessageDeserializeError;
 
 pub mod handshake;
+pub mod ut_holepunch;
 pub mod ut_metadata;
 pub mod ut_pex;
 
@@ -26,6 +29,8 @@ use super::MY_EXTENDED_UT_METADATA;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct PeerExtendedMessageIds {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ut_holepunch: Option<u8>,
     pub ut_metadata: Option<u8>,
     pub ut_pex: Option<u8>,
 }
@@ -35,6 +40,8 @@ impl PeerExtendedMessageIds {
         Self {
             ut_metadata: Some(MY_EXTENDED_UT_METADATA),
             ut_pex: Some(MY_EXTENDED_UT_PEX),
+            // set where uTP is on
+            ut_holepunch: None,
         }
     }
 }
@@ -44,6 +51,7 @@ pub enum ExtendedMessage<ByteBuf: ByteBufT> {
     Handshake(ExtendedHandshake<ByteBuf>),
     UtMetadata(UtMetadata<ByteBuf>),
     UtPex(UtPex<ByteBuf>),
+    UtHolepunch(UtHolepunch),
     Dyn(u8, BencodeValue<ByteBuf>),
 }
 
@@ -77,6 +85,13 @@ impl<'a> ExtendedMessage<ByteBuf<'a>> {
                 out.write_u8(emsg_id)?;
                 bencode_serialize_to_writer(m, &mut out)?;
             }
+            ExtendedMessage::UtHolepunch(m) => {
+                let emsg_id = peer_extended_msg_ids()
+                    .ut_holepunch
+                    .ok_or(SerializeError::NeedHolepunch)?;
+                out.write_u8(emsg_id)?;
+                m.serialize(&mut out)?;
+            }
         }
         Ok(out.position() as usize)
     }
@@ -105,6 +120,9 @@ impl<'a> ExtendedMessage<ByteBuf<'a>> {
             MY_EXTENDED_UT_METADATA => {
                 Ok(ExtendedMessage::UtMetadata(UtMetadata::deserialize(buf)?))
             }
+            MY_EXTENDED_UT_HOLEPUNCH => Ok(ExtendedMessage::UtHolepunch(UtHolepunch::deserialize(
+                &buf,
+            )?)),
             MY_EXTENDED_UT_PEX => Ok(ExtendedMessage::UtPex(from_bytes_contig(&buf)?)),
             _ => Ok(ExtendedMessage::Dyn(emsg_id, from_bytes_contig(&buf)?)),
         }

@@ -638,10 +638,12 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                 .map(|s| s.split(",").map(|v| v.to_string()).collect()),
             port: None,
             persistence,
+            queries_per_second: None,
         })
     };
 
     let mut sopts = SessionOptions {
+        encryption: Default::default(),
         dht,
         // This will be overridden by "server start" below if needed.
         persistence: None,

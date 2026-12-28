@@ -136,11 +136,18 @@ impl PeerStates {
         self.session_stats.seeder_flag_changed(seeder);
     }
 
-    pub fn mark_peer_connecting(&self, h: PeerHandle) -> crate::Result<(PeerRx, PeerTx)> {
+    pub fn mark_peer_connecting(
+        &self,
+        h: PeerHandle,
+        punching: bool,
+    ) -> crate::Result<(PeerRx, PeerTx)> {
         let rx = self
             .with_peer_mut(h, "mark_peer_connecting", |peer| {
-                peer.idle_to_connecting(self)
-                    .ok_or(Error::BugInvalidPeerState)
+                let chans = peer
+                    .idle_to_connecting(self)
+                    .ok_or(Error::BugInvalidPeerState)?;
+                peer.punching = punching;
+                Ok::<_, Error>(chans)
             })
             .ok_or(Error::BugPeerNotFound)??;
         Ok(rx)
@@ -213,7 +220,13 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         peers
             .with_peer_mut(addr, "test", |peer| {
-                peer.incoming_connection(Id20::default(), tx, peers, ConnectionKind::Tcp)
+                peer.incoming_connection(
+                    Id20::default(),
+                    Id20::default(),
+                    tx,
+                    peers,
+                    ConnectionKind::Tcp,
+                )
             })
             .unwrap()
             .unwrap();

@@ -23,6 +23,7 @@ pub(crate) struct PeerCountersAtomic {
     pub total_piece_download_ms: AtomicU64,
     pub times_stolen_from_me: AtomicU32,
     pub times_i_stole: AtomicU32,
+    pub encrypted_connections: AtomicU32,
 }
 
 impl PeerCountersAtomic {
@@ -33,6 +34,13 @@ impl PeerCountersAtomic {
             .fetch_add(elapsed, Ordering::Release);
         self.downloaded_and_checked_pieces
             .fetch_add(1, Ordering::Release);
+        self.downloaded_and_checked_bytes
+            .fetch_add(piece_len, Ordering::Relaxed);
+    }
+
+    /// A piece this peer completed with helpers: its bytes count, but not its
+    /// time, which the helpers shortened.
+    pub(crate) fn on_shared_piece_completed(&self, piece_len: u64) {
         self.downloaded_and_checked_bytes
             .fetch_add(piece_len, Ordering::Relaxed);
     }

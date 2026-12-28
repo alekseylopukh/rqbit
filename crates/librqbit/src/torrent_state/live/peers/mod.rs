@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
 use dashmap::DashMap;
@@ -170,6 +171,19 @@ impl PeerStates {
         Ok(rx)
     }
 
+    /// The peers that have sent nothing for so long, the longest first: they choke us or have
+    /// nothing for us.
+    pub fn useless(&self, silent_for: Duration) -> Vec<PeerTx> {
+        let mut useless: Vec<_> = self
+            .states
+            .iter()
+            .filter_map(|p| p.get_live().map(|l| (l.last_chunk, l.tx.clone())))
+            .filter(|(last_chunk, _)| last_chunk.elapsed() >= silent_for)
+            .collect();
+        useless.sort_unstable_by_key(|(last_chunk, _)| *last_chunk);
+        useless.into_iter().map(|(_, tx)| tx).collect()
+    }
+
     pub fn failures(&self, handle: PeerHandle) -> u32 {
         self.with_peer(handle, |p| p.stats.counters.errors.load(Ordering::Relaxed))
             .unwrap_or(0)
@@ -319,6 +333,27 @@ mod tests {
 
         peers.mark_peer_not_needed(addr).unwrap();
         assert_eq!(live_seeders(&peers), (0, 0));
+    }
+
+    #[test]
+    fn peers_silent_for_long_are_useless() {
+        let peers = make_peer_states();
+        let (a, _rx_a) = add_live_peer(&peers, "127.0.0.1:1234");
+        let (b, _rx_b) = add_live_peer(&peers, "127.0.0.1:1235");
+        let (_, _rx_c) = add_live_peer(&peers, "127.0.0.1:1236");
+        let tx_silent_for = |addr, secs| {
+            peers
+                .with_live_mut(addr, "test", |live| {
+                    live.last_chunk -= Duration::from_secs(secs);
+                    live.tx.clone()
+                })
+                .unwrap()
+        };
+        let a = tx_silent_for(a, 20);
+        let b = tx_silent_for(b, 30);
+        let useless = peers.useless(Duration::from_secs(10));
+        assert_eq!(useless.len(), 2);
+        assert!(useless[0].same_channel(&b) && useless[1].same_channel(&a));
     }
 
     #[test]

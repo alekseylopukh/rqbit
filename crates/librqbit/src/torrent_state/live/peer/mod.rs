@@ -379,6 +379,9 @@ pub(crate) struct LivePeerState {
     // Since when it could have answered: the first request, or the last chunk that came.
     owes_since: Instant,
 
+    /// When it sent a chunk last, or connected.
+    pub last_chunk: Instant,
+
     pub speed: Speed,
 
     request_slots_changed: Arc<Notify>,
@@ -415,6 +418,7 @@ impl LivePeerState {
             late_cancelled_request_tolerance: 0,
             fruitless_unchokes: 0,
             owes_since: Instant::now(),
+            last_chunk: Instant::now(),
             speed: Default::default(),
             request_slots_changed: Default::default(),
             tx,
@@ -455,6 +459,7 @@ impl LivePeerState {
         if self.inflight_requests.remove(chunk) {
             self.fruitless_unchokes = 0;
             self.owes_since = Instant::now();
+            self.last_chunk = self.owes_since;
             self.speed.on_chunk(chunk.size, self.owes_since);
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;

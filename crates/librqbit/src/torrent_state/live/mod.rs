@@ -171,6 +171,8 @@ impl TorrentStateLocked {
     }
 }
 
+const REPLACE_PEERS_EVERY: Duration = Duration::from_secs(30);
+
 const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 
 pub enum AddIncomingPeerResult {
@@ -744,6 +746,19 @@ impl TorrentStateLive {
         );
     }
 
+    /// Every slot is taken: free some for peers that were never tried.
+    fn drop_useless_peers(&self) {
+        const MAX_DROPPED: usize = 4;
+        const SILENT_FOR: Duration = Duration::from_secs(120);
+        if self.is_finished_and_no_active_streams() {
+            return;
+        }
+        for tx in self.peers.useless(SILENT_FOR).iter().take(MAX_DROPPED) {
+            let e = anyhow::anyhow!("sent nothing for long, another peer gets its slot");
+            let _ = tx.send(WriterRequest::Disconnect(Err(e)));
+        }
+    }
+
     async fn task_peer_adder(
         self: Arc<Self>,
         mut peer_queue_rx: UnboundedReceiver<SocketAddr>,
@@ -775,7 +790,15 @@ impl TorrentStateLive {
                 continue;
             }
 
-            let permit = state.peer_semaphore.clone().acquire_owned().await?;
+            let permit = loop {
+                let permit = state.peer_semaphore.clone().acquire_owned();
+                match tokio::time::timeout(REPLACE_PEERS_EVERY, permit).await {
+                    Ok(permit) => break permit?,
+                    // not for one that failed before: useless ones come back as such
+                    Err(_) if state.peers.failures(addr) == 0 => state.drop_useless_peers(),
+                    Err(_) => {}
+                }
+            };
             state.shared.connector.wait_to_dial().await;
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),

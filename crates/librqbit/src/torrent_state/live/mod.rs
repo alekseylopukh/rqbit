@@ -195,8 +195,18 @@ impl DialQueue {
         self.next += 1;
     }
 
+    fn push_all(&mut self, new: &mut UnboundedReceiver<SocketAddr>, peers: &PeerStates) {
+        while let Ok(addr) = new.try_recv() {
+            self.push(peers.failures(addr), addr);
+        }
+    }
+
     fn pop(&mut self) -> Option<SocketAddr> {
         self.peers.pop_first().map(|(_, addr)| addr)
+    }
+
+    fn best_never_failed(&self) -> bool {
+        matches!(self.peers.first_key_value(), Some(((0, _), _)))
     }
 
     fn is_empty(&self) -> bool {
@@ -776,9 +786,18 @@ impl TorrentStateLive {
                 let addr = peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?;
                 queue.push(state.peers.failures(addr), addr);
             }
-            while let Ok(addr) = peer_queue_rx.try_recv() {
-                queue.push(state.peers.failures(addr), addr);
-            }
+            // the address is chosen after the wait: better ones may come meanwhile
+            let permit = loop {
+                let permit = state.peer_semaphore.clone().acquire_owned();
+                let permit = tokio::time::timeout(REPLACE_PEERS_EVERY, permit).await;
+                queue.push_all(&mut peer_queue_rx, &state.peers);
+                match permit {
+                    Ok(permit) => break permit?,
+                    // not for one that failed before: useless ones come back as such
+                    Err(_) if queue.best_never_failed() => state.drop_useless_peers(),
+                    Err(_) => {}
+                }
+            };
             let Some(addr) = queue.pop() else { continue };
             if state.shared.options.disable_upload() && state.is_finished_and_no_active_streams() {
                 debug!(?addr, "ignoring peer as we are finished");
@@ -796,15 +815,6 @@ impl TorrentStateLive {
                 continue;
             }
 
-            let permit = loop {
-                let permit = state.peer_semaphore.clone().acquire_owned();
-                match tokio::time::timeout(REPLACE_PEERS_EVERY, permit).await {
-                    Ok(permit) => break permit?,
-                    // not for one that failed before: useless ones come back as such
-                    Err(_) if state.peers.failures(addr) == 0 => state.drop_useless_peers(),
-                    Err(_) => {}
-                }
-            };
             state.shared.connector.wait_to_dial().await;
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),

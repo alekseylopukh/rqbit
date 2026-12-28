@@ -419,6 +419,7 @@ pub(super) struct ClientOpts {
     pub(super) listen: bool,
     pub(super) initial_peers: Vec<SocketAddr>,
     pub(super) lone_peers: Vec<SocketAddr>,
+    pub(super) peer_limit: Option<usize>,
 }
 
 /// A client downloading the torrent of `seed` into an empty folder.
@@ -445,6 +446,7 @@ pub(super) async fn start_client(seed: &Fixture, opts: ClientOpts) -> anyhow::Re
                 paused: false,
                 initial_peers: (!opts.initial_peers.is_empty()).then_some(opts.initial_peers),
                 lone_peers: opts.lone_peers,
+                peer_limit: opts.peer_limit,
                 ..Default::default()
             }),
         )
@@ -580,6 +582,45 @@ async fn test_a_lone_peer_with_a_bad_piece_delivers_the_others() -> anyhow::Resu
                 _ => {}
             }
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_free_slot_goes_to_a_peer_that_never_failed() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let failing = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let fresh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let client = start_client(
+            &seed,
+            ClientOpts {
+                initial_peers: vec![failing.local_addr()?],
+                peer_limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let live = client.handle.live().context("not live")?;
+        drop(failing.accept().await?);
+
+        live.add_peer_if_not_seen(busy.local_addr()?)?;
+        let mut peer = FakePeer::accept_seeding(&busy, client.info_hash).await?;
+        // the failed one comes back after 10 to 20 seconds
+        for _ in 0..22 {
+            peer.send_raw(&[0; 4]).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        live.add_peer_if_not_seen(fresh.local_addr()?)?;
+        drop(peer);
+        tokio::select! {
+            _ = failing.accept() => bail!("the failed one was first"),
+            r = timeout(Duration::from_secs(10), fresh.accept()) => { r??; }
+        }
+        // it was waiting for the slot too
+        timeout(Duration::from_secs(20), failing.accept()).await??;
         Ok(())
     })
     .await

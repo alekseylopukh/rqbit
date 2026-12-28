@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::SeekFrom,
     sync::{
         Arc,
@@ -95,7 +95,8 @@ impl TorrentStreams {
         use rand::seq::SliceRandom;
         all.shuffle(&mut rand::rng());
 
-        Interleave { all: all.into() }
+        let mut seen = HashSet::new();
+        Interleave { all: all.into() }.filter(move |p| seen.insert(*p))
     }
 
     pub(crate) fn wake_streams_on_piece_completed(
@@ -397,5 +398,38 @@ impl FileStream {
 
     pub fn len(&self) -> u64 {
         self.file_len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIECE: u64 = 4 << 20;
+
+    fn stream_at(streams: &TorrentStreams, position: u64) {
+        streams.streams.insert(
+            streams.next_id(),
+            StreamState {
+                file_id: 0,
+                file_len: PIECE * 20,
+                file_abs_offset: 0,
+                position,
+                waker: None,
+            },
+        );
+    }
+
+    #[test]
+    fn streams_at_the_same_position_yield_a_piece_once() {
+        let lengths = Lengths::new(PIECE * 20, PIECE as u32).unwrap();
+        let streams = TorrentStreams::default();
+        stream_at(&streams, PIECE);
+        stream_at(&streams, PIECE);
+        let pieces: Vec<_> = streams
+            .iter_next_pieces(&lengths)
+            .map(|p| p.get())
+            .collect();
+        assert_eq!(pieces, (1..9).collect::<Vec<_>>());
     }
 }

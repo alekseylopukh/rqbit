@@ -2025,39 +2025,45 @@ impl PeerHandler {
             let n = chunks.len();
             chunks.rotate_left(n * slot / (MAX_HELPERS + 1));
 
-            // Whether to ask for a chunk that so many others were asked for already.
+            // How many others were asked for a chunk, usize::MAX if it is here already.
             // None: the piece is done or taken over, the rest is not ours to fetch.
-            let still_needed =
-                |chunk: &ChunkInfo, max_others: usize| -> crate::Result<Option<bool>> {
-                    let others: Vec<_> = {
-                        let g = self.state.lock_read("chunk_needed");
-                        let pieces = g.get_pieces()?;
-                        let Some(info) = pieces
-                            .get_inflight(next)
-                            .filter(|i| i.is_downloaded_by(self.addr))
-                        else {
-                            return Ok(None);
-                        };
-                        if pieces.chunks().is_chunk_downloaded(chunk) {
-                            return Ok(Some(false));
-                        }
-                        std::iter::once(info.peer)
-                            .chain(info.helpers.iter().copied())
-                            .filter(|p| *p != self.addr)
-                            .collect()
+            let asked_of = |chunk: &ChunkInfo| -> crate::Result<Option<usize>> {
+                let others: Vec<_> = {
+                    let g = self.state.lock_read("chunk_needed");
+                    let pieces = g.get_pieces()?;
+                    let Some(info) = pieces
+                        .get_inflight(next)
+                        .filter(|i| i.is_downloaded_by(self.addr))
+                    else {
+                        return Ok(None);
                     };
-                    let asked = others
+                    if pieces.chunks().is_chunk_downloaded(chunk) {
+                        return Ok(Some(usize::MAX));
+                    }
+                    // an owner that chokes us sends nothing
+                    let owner = info.choked_since.is_none().then_some(info.peer);
+                    owner
+                        .into_iter()
+                        .chain(info.helpers.iter().copied())
+                        .filter(|p| *p != self.addr)
+                        .collect()
+                };
+                Ok(Some(
+                    others
                         .into_iter()
                         .filter(|p| self.state.peers.is_chunk_requested_from(*p, chunk))
-                        .count();
-                    Ok(Some(asked <= max_others))
-                };
+                        .count(),
+                ))
+            };
 
             // First what nobody was asked for, then what others were, their last chunks first:
-            // they come from the front, so few chunks are sent twice when we meet. One such chunk at
-            // first, then 2, 4 and so on: a cancel is too late for what is on its way already.
+            // they come from the front, so few chunks are sent twice when we meet. One such
+            // chunk at first, then twice as many each time: a cancel is too late for what is on
+            // its way already.
             let mut batch = 1;
             let mut batch_left = 0;
+            // those that came may be not written yet
+            let mut asked_for = HashSet::new();
             let mut from_the_end: Vec<_> = self.state.lengths.iter_chunk_infos(next).collect();
             from_the_end.reverse();
             'piece: for max_others in 0..=MAX_HELPERS {
@@ -2065,7 +2071,7 @@ impl PeerHandler {
                     self.state
                         .lock_write("all_requested")
                         .get_pieces_mut()?
-                        .on_all_requested(next);
+                        .on_all_requested(next, self.addr);
                 }
                 let order = if max_others == 0 {
                     &chunks
@@ -2073,21 +2079,23 @@ impl PeerHandler {
                     &from_the_end
                 };
                 for chunk in order {
-                    if self.state.peers.is_chunk_requested_from(self.addr, chunk) {
+                    if asked_for.contains(chunk)
+                        || self.state.peers.is_chunk_requested_from(self.addr, chunk)
+                    {
                         continue;
                     }
-                    match still_needed(chunk, max_others)? {
-                        Some(true) => {}
-                        Some(false) => continue,
+                    let asked = match asked_of(chunk)? {
+                        Some(n) if n <= max_others => n,
+                        Some(_) => continue,
                         None => break 'piece,
-                    }
+                    };
                     let request = Request {
                         index: next.get(),
                         begin: chunk.offset,
                         length: chunk.size,
                     };
 
-                    if max_others > 0 {
+                    if asked > 0 {
                         if batch_left == 0 {
                             aframe!(self.wait_for_requested_chunks()).await;
                             batch_left = batch;
@@ -2112,11 +2120,12 @@ impl PeerHandler {
                     aframe!(self.wait_for_request_slot()).await;
 
                     // The waits above may have been long.
-                    match still_needed(chunk, max_others)? {
-                        Some(true) => {}
-                        Some(false) => continue,
+                    match asked_of(chunk)? {
+                        Some(n) if n <= max_others => {}
+                        Some(_) => continue,
                         None => break 'piece,
                     }
+                    asked_for.insert(*chunk);
 
                     match self
                         .state

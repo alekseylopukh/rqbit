@@ -452,8 +452,10 @@ impl PieceTracker {
         released
     }
 
-    pub fn on_all_requested(&mut self, piece: ValidPieceIndex) {
-        if let Some(info) = self.inflight.get_mut(&piece) {
+    pub fn on_all_requested(&mut self, piece: ValidPieceIndex, peer: PeerHandle) {
+        if let Some(info) = self.inflight.get_mut(&piece)
+            && info.is_downloaded_by(peer)
+        {
             info.all_requested = true;
         }
     }

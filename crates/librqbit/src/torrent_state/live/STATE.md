@@ -139,8 +139,9 @@ IN_FLIGHT → QUEUED (for pieces owned by dead peer)
 
 2. `release_pieces_owned_by()`:
    - Removes all entries from `inflight` where `peer == dead_peer_addr`
-   - For each removed piece, calls `chunks.mark_piece_broken_if_not_have(piece)`
-   - This sets `queue_pieces[p] = true` and clears `chunk_status` for piece
+   - Sets `queue_pieces[p] = true` and keeps `chunk_status`: the next owner asks only for the rest, and
+     the piece counts as shared, as its chunks come from several peers
+   - A piece in `no_helpers` (it was shared and failed its hash check) loses its chunks: one peer sends all of it
    - Returns count of released pieces
 
 This maintains the invariant: pieces transition cleanly from IN_FLIGHT → QUEUED.
@@ -163,7 +164,8 @@ IN_FLIGHT → QUEUED (for all in-flight pieces)
 
 1. `pause()`:
    - Calls `PieceTracker::into_chunks()` which:
-     - For each piece in `inflight`, calls `mark_piece_broken_if_not_have(piece)`
+     - Queues each piece in `inflight` again with the chunks that are here, as after a peer's death
+     - Queues each piece in `hashing` again without them
      - Returns the inner `ChunkTracker`
    - Stores the `ChunkTracker` for resume
 

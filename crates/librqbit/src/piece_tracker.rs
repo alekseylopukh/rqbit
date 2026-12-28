@@ -52,8 +52,8 @@ pub struct InflightPiece {
     /// count too; whoever completes the piece first finishes it.
     pub helpers: Vec<PeerHandle>,
     pub started: Instant,
-    /// Set once a helper joined, even if it left again: the piece's chunks may
-    /// come from several peers.
+    /// Set once a helper joined, even if it left again, and when an earlier owner left some
+    /// chunks: they may come from several peers.
     pub shared: bool,
     /// How many times a new owner started it from nothing.
     pub restarts: u32,
@@ -160,11 +160,13 @@ impl PieceTracker {
     /// Consume the PieceTracker, requeuing any in-flight pieces.
     ///
     /// This is used when pausing a torrent - any pieces that were being downloaded
-    /// need to be put back in the queue so they can be re-downloaded on resume.
+    /// need to be put back in the queue so that the rest of them is downloaded on resume.
     pub fn into_chunks(mut self) -> ChunkTracker {
-        // Requeue all in-flight pieces so they'll be re-downloaded on resume
+        for piece in std::mem::take(&mut self.inflight).into_keys() {
+            self.requeue(piece);
+        }
         // A hash check that ends after the pause has nowhere to put its result.
-        for piece in self.inflight.into_keys().chain(self.hashing) {
+        for piece in self.hashing {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         self.chunks
@@ -295,7 +297,7 @@ impl PieceTracker {
             InflightPiece {
                 peer,
                 helpers: Vec::new(),
-                shared: false,
+                shared: self.chunks.has_chunks_of(piece),
                 restarts: 0,
                 choked_since: None,
                 all_requested: false,
@@ -303,6 +305,16 @@ impl PieceTracker {
             },
         );
         AcquireResult::Reserved(piece)
+    }
+
+    /// Put a piece that was in flight back in the queue with the chunks that are here.
+    fn requeue(&mut self, piece: ValidPieceIndex) {
+        if self.no_helpers.contains(&piece) {
+            // Its next owner fetches all of it, so that a bad hash is its fault.
+            self.chunks.mark_piece_broken_if_not_have(piece);
+        } else {
+            self.chunks.requeue_piece(piece);
+        }
     }
 
     /// Try to steal a piece from a slower peer.
@@ -443,7 +455,7 @@ impl PieceTracker {
         let count = pieces_to_release.len();
         for piece in pieces_to_release {
             self.inflight.remove(&piece);
-            self.chunks.mark_piece_broken_if_not_have(piece);
+            self.requeue(piece);
         }
         count
     }
@@ -581,6 +593,16 @@ mod tests {
         }];
 
         ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap()
+    }
+
+    /// One piece of two chunks.
+    fn tracker_with_large_piece() -> (PieceTracker, FileInfos) {
+        let lengths = Lengths::new(32768, 32768).unwrap();
+        let bf = |b| BF::from_boxed_slice(vec![b; lengths.piece_bitfield_bytes()].into());
+        let mut file_infos = make_test_file_infos(1);
+        file_infos[0].len = 32768;
+        let chunks = ChunkTracker::new(bf(0u8).into_dyn(), bf(0x80), lengths, &file_infos).unwrap();
+        (PieceTracker::new(chunks), file_infos)
     }
 
     fn make_test_file_infos(num_pieces: u32) -> FileInfos {
@@ -1444,6 +1466,42 @@ mod tests {
             assert!(!matches!(r, AcquireResult::Reserved(_)), "got {r:?}");
             assert_eq!(tracker.take_inflight(index(0)).unwrap().1, !alone);
         }
+    }
+
+    fn mark_chunk(tracker: &mut PieceTracker, begin: u32) {
+        let data = [0; 16384];
+        tracker
+            .mark_chunk_downloaded(&Piece::from_data(0, begin, &data[..]))
+            .unwrap();
+    }
+
+    #[test]
+    fn chunks_of_a_peer_that_left_and_of_a_pause_are_kept() {
+        let (mut tracker, file_infos) = tracker_with_large_piece();
+        acquire(&mut tracker, peer(1), &[0], &file_infos);
+        assert!(!tracker.get_inflight(index(0)).unwrap().shared);
+        mark_chunk(&mut tracker, 0);
+        assert_eq!(tracker.release_pieces_owned_by(peer(1)), 1);
+        assert!(tracker.chunks().has_chunks_of(index(0)));
+
+        acquire(&mut tracker, peer(2), &[0], &file_infos);
+        assert!(tracker.get_inflight(index(0)).unwrap().shared);
+        let mut tracker = PieceTracker::new(tracker.into_chunks());
+        assert!(tracker.chunks().has_chunks_of(index(0)));
+
+        // a bad hash is nobody's fault then, and all of the piece is fetched again
+        acquire(&mut tracker, peer(2), &[0], &file_infos);
+        assert!(tracker.take_inflight(index(0)).unwrap().1);
+        tracker.mark_shared_piece_hash_failed(index(0));
+        assert!(!tracker.chunks().has_chunks_of(index(0)));
+
+        // now by one peer alone
+        acquire(&mut tracker, peer(1), &[0], &file_infos);
+        mark_chunk(&mut tracker, 0);
+        tracker.release_pieces_owned_by(peer(1));
+        assert!(!tracker.chunks().has_chunks_of(index(0)));
+        acquire(&mut tracker, peer(2), &[0], &file_infos);
+        assert!(!tracker.take_inflight(index(0)).unwrap().1);
     }
 
     #[test]

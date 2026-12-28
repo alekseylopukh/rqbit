@@ -77,17 +77,18 @@ struct MaybeUsefulNode {
     returned_peers: bool,
 }
 
-fn make_rate_limiter() -> RateLimiter {
-    // TODO: move to configuration, i'm lazy.
-    let dht_queries_per_second = std::env::var("DHT_QUERIES_PER_SECOND")
-        .map(|v| v.parse().expect("couldn't parse DHT_QUERIES_PER_SECOND"))
-        .unwrap_or(250usize);
+fn make_rate_limiter(queries_per_second: Option<usize>) -> RateLimiter {
+    let dht_queries_per_second = queries_per_second.unwrap_or_else(|| {
+        std::env::var("DHT_QUERIES_PER_SECOND")
+            .map(|v| v.parse().expect("couldn't parse DHT_QUERIES_PER_SECOND"))
+            .unwrap_or(250usize)
+    });
 
-    let per_100_ms = dht_queries_per_second / 10;
+    let per_100_ms = (dht_queries_per_second / 10).max(1);
 
     RateLimiter::builder()
         .initial(per_100_ms)
-        .max(dht_queries_per_second)
+        .max(dht_queries_per_second.max(1))
         .interval(Duration::from_millis(100))
         .fair(false)
         .refill(per_100_ms)
@@ -601,6 +602,7 @@ impl DhtState {
         listen_addr: SocketAddr,
         peer_store: PeerStore,
         cancellation_token: CancellationToken,
+        queries_per_second: Option<usize>,
     ) -> Self {
         let routing_table_v4 = routing_table_v4.unwrap_or_else(|| RoutingTable::new(id, None));
         let routing_table_v6 = routing_table_v6.unwrap_or_else(|| RoutingTable::new(id, None));
@@ -612,7 +614,7 @@ impl DhtState {
             routing_table_v6: RwLock::new(routing_table_v6),
             worker_sender: sender,
             listen_addr,
-            rate_limiter: make_rate_limiter(),
+            rate_limiter: make_rate_limiter(queries_per_second),
             peer_store,
             cancellation_token,
         }
@@ -1306,6 +1308,9 @@ pub struct DhtConfig<'a> {
     pub peer_store: Option<PeerStore>,
     pub cancellation_token: Option<CancellationToken>,
     pub bind_device: Option<&'a BindDevice>,
+    /// Limit of outgoing queries. Every query to a new node takes an entry in the NAT table of
+    /// the router, and small routers run out of them. Default 250.
+    pub queries_per_second: Option<usize>,
 }
 
 impl DhtState {
@@ -1354,6 +1359,7 @@ impl DhtState {
                 listen_addr,
                 config.peer_store.unwrap_or_else(|| PeerStore::new(peer_id)),
                 token,
+                config.queries_per_second,
             ));
 
             spawn_with_cancel(

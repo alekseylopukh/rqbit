@@ -410,6 +410,8 @@ pub struct DhtSessionConfig {
     pub port: Option<u16>,
     /// Persistence behavior. If None, persistence is disabled.
     pub persistence: Option<DhtPersistenceConfig>,
+    /// Limit of outgoing DHT queries. Default 250.
+    pub queries_per_second: Option<usize>,
 }
 
 impl Default for DhtSessionConfig {
@@ -418,6 +420,7 @@ impl Default for DhtSessionConfig {
             bootstrap_addrs: None,
             port: None,
             persistence: Some(DhtPersistenceConfig::default()),
+            queries_per_second: None,
         }
     }
 }
@@ -619,6 +622,7 @@ impl Session {
                         dht_config.bootstrap_addrs,
                         Some(token.clone()),
                         bind_device.as_ref(),
+                        dht_config.queries_per_second,
                     )
                     .await
                     .context("error initializing persistent DHT")?
@@ -629,6 +633,7 @@ impl Session {
                         cancellation_token: Some(token.child_token()),
                         bind_device: bind_device.as_ref(),
                         listen_addr: Some(listen_addr),
+                        queries_per_second: dht_config.queries_per_second,
                         ..Default::default()
                     })
                     .await

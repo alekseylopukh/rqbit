@@ -1,6 +1,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     io::SeekFrom,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -39,12 +40,21 @@ impl StreamState {
     }
 
     fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
+        self.window(lengths)
+            .filter_map(|i| lengths.validate_piece_index(i))
+    }
+
+    fn window(&self, lengths: &Lengths) -> Range<u32> {
         let start = self.file_abs_offset + self.position;
         let end = (start + PER_STREAM_BUF_DEFAULT).min(self.file_abs_offset + self.file_len);
-        let dpl = lengths.default_piece_length();
-        let start_id = (start / dpl as u64).try_into().unwrap();
-        let end_id = end.div_ceil(dpl as u64).try_into().unwrap();
-        (start_id..end_id).filter_map(|i| lengths.validate_piece_index(i))
+        let dpl = lengths.default_piece_length() as u64;
+        (start / dpl).try_into().unwrap()..end.div_ceil(dpl).try_into().unwrap()
+    }
+
+    fn behind_window(&self, lengths: &Lengths) -> Range<u32> {
+        let end =
+            (self.file_abs_offset + self.file_len).div_ceil(lengths.default_piece_length() as u64);
+        self.window(lengths).end..end.try_into().unwrap()
     }
 }
 
@@ -97,6 +107,14 @@ impl TorrentStreams {
 
         let mut seen = HashSet::new();
         Interleave { all: all.into() }.filter(move |p| seen.insert(*p))
+    }
+
+    /// What each stream reads later: from the end of its window to the end of its file.
+    pub(crate) fn later_pieces(&self, lengths: &Lengths) -> Vec<Range<u32>> {
+        self.streams
+            .iter()
+            .map(|s| s.behind_window(lengths))
+            .collect()
     }
 
     pub(crate) fn wake_streams_on_piece_completed(

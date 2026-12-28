@@ -1735,6 +1735,7 @@ impl PeerHandler {
                     peer_avg_time: self.counters.average_piece_download_time(),
                     lone_peers: &self.state.shared.options.lone_peers,
                     priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
+                    later_pieces: &self.state.streams.later_pieces(&self.state.lengths),
                     file_priorities,
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),

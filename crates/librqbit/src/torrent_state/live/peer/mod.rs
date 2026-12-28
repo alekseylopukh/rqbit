@@ -439,8 +439,11 @@ impl LivePeerState {
         true
     }
 
-    pub fn has_no_requests(&self) -> bool {
-        self.inflight_requests.is_empty()
+    pub fn has_no_requests_for(&self, piece: ValidPieceIndex) -> bool {
+        !self
+            .inflight_requests
+            .iter()
+            .any(|c| c.piece_index == piece)
     }
 
     pub fn is_requested(&self, chunk: &ChunkInfo) -> bool {

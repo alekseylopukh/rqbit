@@ -1919,7 +1919,7 @@ impl PeerHandler {
         }
     }
 
-    async fn wait_for_requested_chunks(&self) {
+    async fn wait_for_requested_chunks(&self, piece: ValidPieceIndex) {
         loop {
             let Some(notify) = self.request_slots_changed() else {
                 return;
@@ -1928,7 +1928,7 @@ impl PeerHandler {
             if self
                 .state
                 .peers
-                .with_live(self.addr, |live| live.has_no_requests())
+                .with_live(self.addr, |live| live.has_no_requests_for(piece))
                 .unwrap_or(true)
             {
                 return;
@@ -2097,7 +2097,7 @@ impl PeerHandler {
 
                     if asked > 0 {
                         if batch_left == 0 {
-                            aframe!(self.wait_for_requested_chunks()).await;
+                            aframe!(self.wait_for_requested_chunks(next)).await;
                             batch_left = batch;
                             batch *= 2;
                         }

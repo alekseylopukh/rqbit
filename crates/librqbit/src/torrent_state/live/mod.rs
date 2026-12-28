@@ -45,7 +45,7 @@ pub mod stats;
 
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::{
@@ -177,6 +177,28 @@ pub enum AddIncomingPeerResult {
     Added,
     AlreadyActive,
     ConcurrencyLimitReached,
+}
+
+/// Peers to connect to: those that failed the fewest times first, then in the order they came.
+#[derive(Default)]
+struct DialQueue {
+    peers: BTreeMap<(u32, u64), SocketAddr>,
+    next: u64,
+}
+
+impl DialQueue {
+    fn push(&mut self, failures: u32, addr: SocketAddr) {
+        self.peers.insert((failures, self.next), addr);
+        self.next += 1;
+    }
+
+    fn pop(&mut self) -> Option<SocketAddr> {
+        self.peers.pop_first().map(|(_, addr)| addr)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
 }
 
 pub struct TorrentStateLive {
@@ -727,8 +749,16 @@ impl TorrentStateLive {
         mut peer_queue_rx: UnboundedReceiver<SocketAddr>,
     ) -> crate::Result<()> {
         let state = self;
+        let mut queue = DialQueue::default();
         loop {
-            let addr = peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?;
+            if queue.is_empty() {
+                let addr = peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?;
+                queue.push(state.peers.failures(addr), addr);
+            }
+            while let Ok(addr) = peer_queue_rx.try_recv() {
+                queue.push(state.peers.failures(addr), addr);
+            }
+            let Some(addr) = queue.pop() else { continue };
             if state.shared.options.disable_upload() && state.is_finished_and_no_active_streams() {
                 debug!(?addr, "ignoring peer as we are finished");
                 state.peers.mark_peer_not_needed(addr);
@@ -746,6 +776,7 @@ impl TorrentStateLive {
             }
 
             let permit = state.peer_semaphore.clone().acquire_owned().await?;
+            state.shared.connector.wait_to_dial().await;
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),
                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
@@ -2671,4 +2702,22 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     }
 
     Some(client_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peers_that_failed_least_are_dialled_first() {
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut queue = DialQueue::default();
+        for (failures, port) in [(1, 1), (0, 2), (3, 3), (0, 4)] {
+            queue.push(failures, addr(port));
+        }
+        let order: Vec<_> = std::iter::from_fn(|| queue.pop())
+            .map(|a| a.port())
+            .collect();
+        assert_eq!(order, [2, 4, 1, 3]);
+    }
 }

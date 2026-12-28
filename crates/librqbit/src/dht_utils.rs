@@ -47,6 +47,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
         let client_name_and_version = client_name_and_version.clone();
         async move {
             let token = semaphore.acquire().await?;
+            connector.wait_to_dial().await;
             let ret = peer_info_reader::read_metainfo_from_peer(
                 addr,
                 peer_id,

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 use dashmap::DashMap;
@@ -168,6 +168,11 @@ impl PeerStates {
             })
             .ok_or(Error::BugPeerNotFound)??;
         Ok(rx)
+    }
+
+    pub fn failures(&self, handle: PeerHandle) -> u32 {
+        self.with_peer(handle, |p| p.stats.counters.errors.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     pub fn reset_peer_backoff(&self, handle: PeerHandle) {

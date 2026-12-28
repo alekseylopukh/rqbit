@@ -461,3 +461,29 @@ async fn test_fake_peer_downloads_a_block_from_a_seeder() -> anyhow::Result<()> 
     })
     .await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_many_peers_are_not_dialled_at_once() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let silent = (0..100)
+            .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let client = start_client(
+            &seed,
+            ClientOpts {
+                initial_peers: silent
+                    .iter()
+                    .map(|l| l.local_addr())
+                    .collect::<Result<_, _>>()?,
+                ..Default::default()
+            },
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let dialled = client.session.stats_snapshot().connections.tcp.v4.attempts;
+        assert!((30..60).contains(&dialled), "{dialled}");
+        Ok(())
+    })
+    .await
+}

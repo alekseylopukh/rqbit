@@ -2066,7 +2066,8 @@ impl PeerHandler {
             let mut asked_for = HashSet::new();
             let mut from_the_end: Vec<_> = self.state.lengths.iter_chunk_infos(next).collect();
             from_the_end.reverse();
-            'piece: for max_others in 0..=MAX_HELPERS {
+            let mut max_others = 0;
+            'piece: while max_others <= MAX_HELPERS {
                 if max_others == 1 {
                     self.state
                         .lock_write("all_requested")
@@ -2105,6 +2106,9 @@ impl PeerHandler {
                             .await;
                             batch_left = batch;
                             batch *= 2;
+                            // chunks of a peer that left meanwhile go first
+                            max_others = 0;
+                            continue 'piece;
                         }
                         batch_left -= 1;
                     }
@@ -2167,6 +2171,7 @@ impl PeerHandler {
                         return Ok(());
                     }
                 }
+                max_others += 1;
             }
         }
     }

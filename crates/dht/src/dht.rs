@@ -84,14 +84,16 @@ fn make_rate_limiter(queries_per_second: Option<usize>) -> RateLimiter {
             .unwrap_or(30usize)
     });
 
-    let per_100_ms = (dht_queries_per_second / 10).max(1);
+    let per_second = dht_queries_per_second.max(1);
+    // About every 100 ms, less often for a limit below 10.
+    let refill = (per_second / 10).max(1);
 
     RateLimiter::builder()
-        .initial(per_100_ms)
-        .max(dht_queries_per_second.max(1))
-        .interval(Duration::from_millis(100))
+        .initial(refill)
+        .max(per_second)
+        .interval(Duration::from_secs_f64(refill as f64 / per_second as f64))
         .fair(false)
-        .refill(per_100_ms)
+        .refill(refill)
         .build()
 }
 

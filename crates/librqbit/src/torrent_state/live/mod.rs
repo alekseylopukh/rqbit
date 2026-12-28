@@ -451,6 +451,10 @@ impl TorrentStateLive {
         )>,
     ) -> crate::Result<()> {
         while let Some((addr, tx, ci)) = rx.recv().await {
+            // Queued by an earlier connection to this address: the request below isn't its own.
+            if tx.is_closed() {
+                continue;
+            }
             let wanted = self
                 .peers
                 .with_live_mut(addr, "take_upload_request", |live| {
@@ -1850,6 +1854,22 @@ impl PeerHandler {
     fn on_i_am_choked(&self) {
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
         self.notify_request_slots_changed();
+
+        let released = match self.state.lock_write("release_shared").get_pieces_mut() {
+            Ok(pieces) => pieces.release_shared_pieces_of(self.addr),
+            Err(_) => return,
+        };
+        if released.is_empty() {
+            return;
+        }
+        self.state
+            .peers
+            .with_live_mut(self.addr, "cancel_released", |live| {
+                for piece in released {
+                    live.cancel_inflight_requests_for_piece(piece);
+                }
+            });
+        self.state.new_pieces_notify.notify_waiters();
     }
 
     fn on_peer_interested(&self) {
@@ -2064,6 +2084,7 @@ impl PeerHandler {
                 && let Ok(pieces) = state.lock_write("mark_piece_not_hashed").get_pieces_mut()
             {
                 pieces.mark_piece_not_hashed(chunk_info.piece_index);
+                state.new_pieces_notify.notify_waiters();
             }
             match checked? {
                 true => {

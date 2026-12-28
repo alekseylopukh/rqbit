@@ -238,8 +238,7 @@ impl PieceTracker {
             return result;
         }
 
-        // 2. Try reserve from priority_pieces then queued pieces
-        // First check priority pieces that aren't already downloaded, in-flight or being hashed
+        // 2. Priority pieces that aren't already downloaded or being hashed
         let help_after = req
             .peer_avg_time
             .unwrap_or(Duration::ZERO)
@@ -285,7 +284,7 @@ impl PieceTracker {
             }
         }
 
-        // Then check naturally ordered queued pieces
+        // 3. Queued pieces, what a stream reads later first
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight). One being
         // hashed is there too if its file was selected again meanwhile (update_only_files).
         let queued = req
@@ -304,7 +303,7 @@ impl PieceTracker {
             return self.reserve_piece(piece, req.peer);
         }
 
-        // 3. Try steal with 3x threshold (moderately slow peer)
+        // 4. Try steal with 3x threshold (moderately slow peer)
         if let Some(result) = self.try_steal(&req, 3.0) {
             return result;
         }

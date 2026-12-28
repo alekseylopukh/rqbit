@@ -410,7 +410,7 @@ pub struct DhtSessionConfig {
     pub port: Option<u16>,
     /// Persistence behavior. If None, persistence is disabled.
     pub persistence: Option<DhtPersistenceConfig>,
-    /// Limit of outgoing DHT queries. Default 250.
+    /// Limit of outgoing DHT queries per second. Default 30.
     pub queries_per_second: Option<usize>,
 }
 

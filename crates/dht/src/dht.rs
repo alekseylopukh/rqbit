@@ -81,7 +81,7 @@ fn make_rate_limiter(queries_per_second: Option<usize>) -> RateLimiter {
     let dht_queries_per_second = queries_per_second.unwrap_or_else(|| {
         std::env::var("DHT_QUERIES_PER_SECOND")
             .map(|v| v.parse().expect("couldn't parse DHT_QUERIES_PER_SECOND"))
-            .unwrap_or(250usize)
+            .unwrap_or(30usize)
     });
 
     let per_100_ms = (dht_queries_per_second / 10).max(1);
@@ -1341,7 +1341,7 @@ pub struct DhtConfig<'a> {
     pub cancellation_token: Option<CancellationToken>,
     pub bind_device: Option<&'a BindDevice>,
     /// Limit of outgoing queries. Every query to a new node takes an entry in the NAT table of
-    /// the router, and small routers run out of them. Default 250.
+    /// the router, and small routers run out of them. Default 30.
     pub queries_per_second: Option<usize>,
 }
 

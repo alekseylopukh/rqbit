@@ -167,7 +167,7 @@ mod tests {
     fn test_prepare_2_ioslices() {
         // Test empty request
         let result = prepare_2_ioslices(&[1, 2, 3], &[4, 5, 6], 0, 0).unwrap();
-        assert_eq!(result, [&[][..], &[][..]]);
+        assert_eq!(result, [&[0u8; 0][..], &[][..]]);
 
         // Test single slice scenarios
         let result = prepare_2_ioslices(&[1, 2, 3], &[4, 5, 6], 0, 2).unwrap();

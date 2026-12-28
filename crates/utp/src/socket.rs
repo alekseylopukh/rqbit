@@ -240,7 +240,8 @@ type ConnectToken = u64;
 
 struct Connecting {
     token: ConnectToken,
-    start: Instant,
+    /// None once the SYN was sent again: which one gets the answer isn't known.
+    sent: Option<Instant>,
     seq_nr: SeqNr,
     connection_id: SeqNr,
     requester: ConnectRequest,
@@ -505,7 +506,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                     seq_nr,
                     connection_id: conn_id,
                     requester: sender,
-                    start: self.env.now(),
+                    sent: Some(self.env.now()),
                 };
                 if self.connecting.entry(addr).or_default().insert(c) {
                     self.next_connection_id += 2;
@@ -515,7 +516,6 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                 }
             }
             ControlRequest::ResendSyn(addr, token) => {
-                let now = self.env.now();
                 let Some(c) = self
                     .connecting
                     .get_mut(&addr)
@@ -523,7 +523,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                 else {
                     return;
                 };
-                c.start = now;
+                c.sent = None;
                 let (connection_id, seq_nr) = (c.connection_id, c.seq_nr);
                 let buf = self.syn(connection_id, seq_nr);
                 if let Err(e) = self.socket.transport.send_to(&buf, addr).await {
@@ -588,7 +588,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
 
         let now = self.env.now();
         let (tx, rx) = unbounded_channel();
-        let args = StreamArgs::new_outgoing(&msg.header, conn.start, now)
+        let args = StreamArgs::new_outgoing(&msg.header, conn.sent.map(|at| now - at))
             .with_parent_span(conn.requester.created_span.clone());
 
         let recv_key = (addr, msg.header.connection_id);

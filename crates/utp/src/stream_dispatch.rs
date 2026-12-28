@@ -1601,11 +1601,7 @@ pub struct StreamArgs {
 }
 
 impl StreamArgs {
-    pub fn new_outgoing(
-        remote_ack: &UtpHeader,
-        syn_sent_ts: Instant,
-        ack_received_ts: Instant,
-    ) -> Self {
+    pub fn new_outgoing(remote_ack: &UtpHeader, rtt: Option<Duration>) -> Self {
         let conn_id = remote_ack.connection_id;
         Self {
             conn_id_recv: conn_id,
@@ -1622,7 +1618,7 @@ impl StreamArgs {
             last_sent_ack_nr: remote_ack.seq_nr - 1,
             last_consumed_remote_seq_nr: remote_ack.seq_nr - 1,
 
-            rtt: Some(ack_received_ts - syn_sent_ts),
+            rtt,
 
             state: VirtualSocketState::Established,
 

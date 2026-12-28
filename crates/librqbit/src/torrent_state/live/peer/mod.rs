@@ -35,6 +35,7 @@ pub(crate) struct Peer {
     pub holepunch_relay: Option<PeerHandle>,
     /// The peer was told to connect to us at the same time as we connect to it.
     pub punching: bool,
+    pub last_punch: Option<Instant>,
 }
 
 impl Peer {
@@ -56,6 +57,7 @@ impl Peer {
             outgoing_address: None,
             holepunch_relay: None,
             punching: false,
+            last_punch: None,
         }
     }
 
@@ -65,6 +67,7 @@ impl Peer {
             outgoing_address: Some(addr),
             holepunch_relay: None,
             punching: false,
+            last_punch: None,
             stats: Default::default(),
             state: Default::default(),
         }
@@ -97,6 +100,7 @@ impl Peer {
 }
 
 #[derive(Debug, Default)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PeerState {
     #[default]
     // Will be tried to be connected as soon as possible.
@@ -269,6 +273,27 @@ impl Peer {
 
 const MAX_FRUITLESS_UNCHOKES: u32 = 16;
 
+/// So many in 10 seconds.
+#[derive(Debug, Default)]
+pub(crate) struct Quota {
+    since: Option<Instant>,
+    used: u32,
+}
+
+impl Quota {
+    pub fn take(&mut self, max: u32) -> bool {
+        if self
+            .since
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+        {
+            self.since = Some(Instant::now());
+            self.used = 0;
+        }
+        self.used += 1;
+        self.used <= max
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
     #[allow(dead_code)]
@@ -314,6 +339,8 @@ pub(crate) struct LivePeerState {
     pub encrypted: bool,
     /// Supports ut_holepunch.
     pub holepunch: bool,
+    /// Its requests to tell another peer to connect to it.
+    pub rendezvous: Quota,
 }
 
 impl LivePeerState {
@@ -339,6 +366,7 @@ impl LivePeerState {
             upload_requests: Default::default(),
             encrypted: false,
             holepunch: false,
+            rendezvous: Default::default(),
         }
     }
 

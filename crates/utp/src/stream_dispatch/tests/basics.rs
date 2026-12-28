@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use std::num::NonZeroUsize;
 
 use tokio::io::AsyncWriteExt;
@@ -11,8 +13,7 @@ use crate::{
         StreamArgs,
         tests::{make_test_vsock, make_test_vsock_args},
     },
-    test_util::{env::MockUtpEnvironment, setup_test_logging},
-    traits::UtpEnvironment,
+    test_util::setup_test_logging,
 };
 
 #[tokio::test]
@@ -270,7 +271,6 @@ async fn test_sequence_numbers_incoming() {
 async fn test_sequence_numbers_outgoing() {
     // The same test as test_sequence_numbers_incoming but in reverse.
     setup_test_logging();
-    let env = MockUtpEnvironment::default();
     let mut t = make_test_vsock_args(
         Default::default(),
         StreamArgs::new_outgoing(
@@ -281,8 +281,7 @@ async fn test_sequence_numbers_outgoing() {
                 wnd_size: 1024 * 1024,
                 ..Default::default()
             },
-            env.now(),
-            env.now(),
+            Some(Duration::ZERO),
         ),
         Default::default(),
     );

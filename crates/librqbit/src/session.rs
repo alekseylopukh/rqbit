@@ -1067,7 +1067,10 @@ impl Session {
                         }
                     }
                 },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
+                // A pattern that leaves errors out would stop polling the other checks until the
+                // next connection comes.
+                Some(checked) = futs.next(), if !futs.is_empty() => {
+                    let Ok((live, checked)) = checked else { continue };
                     let (addr, kind) = (checked.addr, checked.kind);
                     if let Err(e) = live.add_incoming_peer(checked) {
                         warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");

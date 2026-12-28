@@ -26,6 +26,10 @@ pub const MAX_HELPERS: usize = 2;
 /// peer needs on average for a whole piece, and at most this long.
 pub const HELP_AFTER_MAX: Duration = Duration::from_secs(1);
 
+/// How long a peer that chokes us keeps a piece nobody may help with. Other clients choose whom
+/// to unchoke every 10 to 30 seconds.
+const CHOKED_OWNER_KEEPS: Duration = Duration::from_secs(30);
+
 use buffers::ByteBuf;
 use librqbit_core::lengths::ValidPieceIndex;
 use peer_binary_protocol::Piece;
@@ -49,6 +53,8 @@ pub struct InflightPiece {
     pub shared: bool,
     /// How many times a new owner started it from nothing.
     pub restarts: u32,
+    /// Since when its owner chokes us.
+    pub choked_since: Option<Instant>,
 }
 
 impl InflightPiece {
@@ -265,6 +271,7 @@ impl PieceTracker {
                 helpers: Vec::new(),
                 shared: false,
                 restarts: 0,
+                choked_since: None,
                 started: Instant::now(),
             },
         );
@@ -282,8 +289,9 @@ impl PieceTracker {
         P: Fn(ValidPieceIndex) -> bool,
         S: Fn(ValidPieceIndex) -> bool,
     {
-        let my_avg = req.peer_avg_time?;
-        let min_elapsed = Duration::from_secs_f64(my_avg.as_secs_f64() * threshold);
+        let min_elapsed = req
+            .peer_avg_time
+            .map(|avg| Duration::from_secs_f64(avg.as_secs_f64() * threshold));
 
         // Find the slowest piece from another peer that exceeds threshold
         // and that the stealing peer actually has (can download)
@@ -296,9 +304,15 @@ impl PieceTracker {
             .filter(|(p, _)| (req.peer_has_piece)(**p))
             .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
             .filter(|(p, _, elapsed)| {
+                let info = &self.inflight[p];
                 // More time after every restart, or a slow line would never finish it.
-                let restarts = self.inflight[p].restarts.min(16);
-                *elapsed >= min_elapsed * (1 << restarts)
+                let more = 1 << info.restarts.min(16);
+                min_elapsed.is_some_and(|min| *elapsed >= min * more)
+                    // Nobody can help with it, so anyone may take it.
+                    || self.no_helpers.contains(p)
+                        && info
+                            .choked_since
+                            .is_some_and(|at| at.elapsed() >= CHOKED_OWNER_KEEPS * more)
             })
             .max_by_key(|(_, _, elapsed)| *elapsed)?;
 
@@ -322,6 +336,7 @@ impl PieceTracker {
         info.peer = req.peer;
         info.helpers.retain(|h| *h != req.peer);
         info.started = Instant::now();
+        info.choked_since = None;
 
         Some(AcquireResult::Stolen {
             piece,
@@ -381,6 +396,7 @@ impl PieceTracker {
             info.helpers.retain(|h| *h != peer);
             if info.peer == peer && !info.helpers.is_empty() {
                 info.peer = info.helpers.remove(0);
+                info.choked_since = None;
             }
         }
 
@@ -400,31 +416,31 @@ impl PieceTracker {
         count
     }
 
-    /// A peer choked us: it stops helping, and leaves the pieces that a helper can take over. Those
-    /// that can't have helpers are queued again, nobody else could join them.
+    /// A peer choked us: it stops helping, and leaves the pieces that a helper can take over.
     /// Returns the pieces it no longer downloads.
-    pub fn release_shared_pieces_of(&mut self, peer: PeerHandle) -> Vec<ValidPieceIndex> {
-        let mut released: Vec<_> = self
-            .inflight
-            .iter()
-            .filter(|(p, info)| info.peer == peer && self.no_helpers.contains(p))
-            .map(|(p, _)| *p)
-            .collect();
-        for piece in &released {
-            self.inflight.remove(piece);
-            self.chunks.mark_piece_broken_if_not_have(*piece);
-        }
+    pub fn on_choked_by(&mut self, peer: PeerHandle) -> Vec<ValidPieceIndex> {
+        let mut released = Vec::new();
         for (piece, info) in &mut self.inflight {
             if info.peer == peer && !info.helpers.is_empty() {
                 info.peer = info.helpers.remove(0);
+                info.choked_since = None;
             } else if let Some(i) = info.helpers.iter().position(|h| *h == peer) {
                 info.helpers.remove(i);
             } else {
+                if info.peer == peer {
+                    info.choked_since.get_or_insert_with(Instant::now);
+                }
                 continue;
             }
             released.push(*piece);
         }
         released
+    }
+
+    pub fn on_unchoked_by(&mut self, peer: PeerHandle) {
+        for info in self.inflight.values_mut().filter(|i| i.peer == peer) {
+            info.choked_since = None;
+        }
     }
 
     // === QUERIES ===
@@ -1205,23 +1221,40 @@ mod tests {
         acquire(&mut tracker, peer(2), &[0], &file_infos);
         acquire(&mut tracker, peer(3), &[0], &file_infos);
 
-        assert_eq!(tracker.release_shared_pieces_of(peer(3)), [index(0)]);
-        assert_eq!(tracker.release_shared_pieces_of(peer(1)), [index(0)]);
+        assert_eq!(tracker.on_choked_by(peer(3)), [index(0)]);
+        assert_eq!(tracker.on_choked_by(peer(1)), [index(0)]);
         let info = tracker.get_inflight(index(0)).unwrap();
         assert_eq!(info.peer, peer(2));
         assert!(info.helpers.is_empty());
 
         // nobody to leave it to
-        assert!(tracker.release_shared_pieces_of(peer(2)).is_empty());
+        assert!(tracker.on_choked_by(peer(2)).is_empty());
         assert_eq!(tracker.get_inflight(index(0)).unwrap().peer, peer(2));
 
-        // nobody can join it: queued again
+        // nobody can help with it: kept for a while, then anyone may take it
         tracker.take_inflight(index(0));
         tracker.mark_shared_piece_hash_failed(index(0));
         acquire(&mut tracker, peer(1), &[0], &file_infos);
-        assert_eq!(tracker.release_shared_pieces_of(peer(1)), [index(0)]);
-        let r = acquire(&mut tracker, peer(2), &[0], &file_infos);
-        assert!(matches!(r, AcquireResult::Reserved(p) if p == index(0)));
+        assert!(tracker.on_choked_by(peer(1)).is_empty());
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let mut acquire_new = || {
+            let r = tracker.acquire_piece(AcquireRequest {
+                peer: peer(2),
+                peer_avg_time: None,
+                priority_pieces: std::iter::once(index(0)),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |p| p == index(0),
+                can_steal: |_| true,
+            });
+            let info = tracker.inflight.get_mut(&index(0)).unwrap();
+            info.choked_since = Instant::now().checked_sub(CHOKED_OWNER_KEEPS);
+            r
+        };
+        let r = acquire_new();
+        assert!(matches!(r, AcquireResult::NoneAvailable), "got {r:?}");
+        let r = acquire_new();
+        assert!(matches!(r, AcquireResult::Stolen { .. }), "got {r:?}");
     }
 
     #[test]

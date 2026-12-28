@@ -18,6 +18,7 @@ async fn session(
     dir: &Path,
     download_bps: Option<u32>,
     encryption: EncryptionPolicy,
+    dials_tcp: bool,
 ) -> anyhow::Result<Arc<Session>> {
     Session::new_with_opts(
         dir.into(),
@@ -29,7 +30,10 @@ async fn session(
                 ipv4_only: true,
                 ..Default::default()
             }),
-            connect: Some(ConnectionOptions::default()),
+            connect: Some(ConnectionOptions {
+                enable_tcp: dials_tcp,
+                ..Default::default()
+            }),
             ipv4_only: true,
             disable_local_service_discovery: true,
             ratelimits: LimitsConfig {
@@ -64,7 +68,12 @@ async fn add(
         .context("into_handle")
 }
 
-async fn downloads_through_a_punched_hole(encryption: EncryptionPolicy) -> anyhow::Result<()> {
+/// `seeder_dials`: the relay knows the seeder only because it connected to it, as from behind a NAT.
+async fn downloads_through_a_punched_hole(
+    encryption: EncryptionPolicy,
+    seeder_dials: bool,
+) -> anyhow::Result<()> {
+    crate::tests::test_util::setup_test_logging();
     let dir = TempDir::with_prefix("holepunch_e2e")?;
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src)?;
@@ -81,23 +90,23 @@ async fn downloads_through_a_punched_hole(encryption: EncryptionPolicy) -> anyho
     .await?
     .as_bytes()?;
 
-    let seeder = session(dir.path(), None, encryption).await?;
-    let seeded = add(&seeder, &torrent, &src, None).await?;
-    timeout(Duration::from_secs(20), seeded.wait_until_completed()).await??;
+    // Slow, so that it neither finishes nor gives the client much.
+    let relay = session(dir.path(), Some(16384), encryption, true).await?;
+    let relay_addr = relay.listen_addr().context("relay not listening")?;
+    let seeder = session(dir.path(), None, encryption, false).await?;
     let seeder_addr = seeder.listen_addr().context("seeder not listening")?;
 
-    // Slow, so that it neither finishes nor gives the client much.
-    let relay = session(dir.path(), Some(16384), encryption).await?;
-    add(
-        &relay,
-        &torrent,
-        &dir.path().join("relay"),
-        Some(seeder_addr),
-    )
-    .await?;
-    let relay_addr = relay.listen_addr().context("relay not listening")?;
+    let relayed = dir.path().join("relay");
+    if seeder_dials {
+        add(&relay, &torrent, &relayed, None).await?;
+    }
+    let seeded = add(&seeder, &torrent, &src, seeder_dials.then_some(relay_addr)).await?;
+    timeout(Duration::from_secs(20), seeded.wait_until_completed()).await??;
+    if !seeder_dials {
+        add(&relay, &torrent, &relayed, Some(seeder_addr)).await?;
+    }
 
-    let client = session(dir.path(), None, encryption).await?;
+    let client = session(dir.path(), None, encryption, true).await?;
     client.connector.only_punched.set(seeder_addr).unwrap();
     let out = dir.path().join("client");
     let handle = add(&client, &torrent, &out, Some(relay_addr)).await?;
@@ -110,10 +119,15 @@ async fn downloads_through_a_punched_hole(encryption: EncryptionPolicy) -> anyho
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_a_hole_is_punched() -> anyhow::Result<()> {
-    downloads_through_a_punched_hole(EncryptionPolicy::Disabled).await
+    downloads_through_a_punched_hole(EncryptionPolicy::Disabled, false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_hole_is_punched_to_a_peer_that_connected_to_the_relay() -> anyhow::Result<()> {
+    downloads_through_a_punched_hole(EncryptionPolicy::Disabled, true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_a_hole_is_punched_for_an_encrypted_connection() -> anyhow::Result<()> {
-    downloads_through_a_punched_hole(EncryptionPolicy::Prefer).await
+    downloads_through_a_punched_hole(EncryptionPolicy::Prefer, false).await
 }

@@ -136,9 +136,14 @@ impl PeerStates {
         self.session_stats.seeder_flag_changed(seeder);
     }
 
-    pub fn mark_peer_connecting(&self, h: PeerHandle) -> crate::Result<(PeerRx, PeerTx)> {
+    pub fn mark_peer_connecting(
+        &self,
+        h: PeerHandle,
+        punching: bool,
+    ) -> crate::Result<(PeerRx, PeerTx)> {
         let rx = self
             .with_peer_mut(h, "mark_peer_connecting", |peer| {
+                peer.punching = punching;
                 peer.idle_to_connecting(self)
                     .ok_or(Error::BugInvalidPeerState)
             })

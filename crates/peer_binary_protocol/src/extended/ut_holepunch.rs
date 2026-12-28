@@ -71,7 +71,7 @@ impl UtHolepunch {
         let [kind, family] = *take(&mut b)?;
         let ip = match family {
             0 => IpAddr::from(Ipv4Addr::from(*take::<4>(&mut b)?)),
-            1 => IpAddr::from(Ipv6Addr::from(*take::<16>(&mut b)?)),
+            1 => IpAddr::from(Ipv6Addr::from(*take::<16>(&mut b)?)).to_canonical(),
             _ => return Err(MessageDeserializeError::UtHolepunchInvalid),
         };
         let port = u16::from_be_bytes(*take(&mut b)?);
@@ -129,6 +129,11 @@ mod tests {
                 assert!(parse(&b[..7]).is_err());
             }
         }
+        let mapped = UtHolepunch {
+            kind: HolepunchKind::Connect,
+            addr: "[::ffff:1.2.3.4]:258".parse().unwrap(),
+        };
+        assert_eq!(parse(&bytes(mapped)).unwrap(), connect);
         assert!(parse(&[3, 0, 1, 2, 3, 4, 1, 2, 0, 0, 0, 0]).is_err());
         assert!(parse(&[0, 2, 1, 2, 3, 4, 1, 2, 0, 0, 0, 0]).is_err());
     }

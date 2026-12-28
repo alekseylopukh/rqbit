@@ -16,7 +16,6 @@ use crate::{
         tests::{calc_mtu_for_mss, make_msg, make_test_vsock, make_test_vsock_args},
     },
     test_util::{env::MockUtpEnvironment, setup_test_logging},
-    traits::UtpEnvironment,
 };
 
 #[tokio::test]
@@ -767,8 +766,7 @@ async fn test_read_gets_eof_on_fin_real_world_packets() {
                 wnd_size: 1024,
                 ..Default::default()
             },
-            env.now(),
-            env.now(),
+            Some(Duration::ZERO),
         ),
         env,
     );

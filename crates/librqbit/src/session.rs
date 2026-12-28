@@ -287,6 +287,11 @@ pub struct AddTorrentOptions {
     /// Initial peers to start of with.
     pub initial_peers: Option<Vec<SocketAddr>>,
 
+    /// Those of the peers that never share a piece with each other, such as local web seeds that
+    /// all read from the same server.
+    #[serde(default)]
+    pub lone_peers: Vec<SocketAddr>,
+
     /// Max concurrent connected peers.
     pub peer_limit: Option<usize>,
 
@@ -1444,6 +1449,7 @@ impl Session {
                     output_folder,
                     ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
+                    lone_peers: opts.lone_peers.clone(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,

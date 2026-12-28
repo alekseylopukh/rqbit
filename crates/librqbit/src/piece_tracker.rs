@@ -108,7 +108,8 @@ impl PieceTracker {
     /// need to be put back in the queue so they can be re-downloaded on resume.
     pub fn into_chunks(mut self) -> ChunkTracker {
         // Requeue all in-flight pieces so they'll be re-downloaded on resume
-        for piece in self.inflight.into_keys() {
+        // A hash check that ends after the pause has nowhere to put its result.
+        for piece in self.inflight.into_keys().chain(self.hashing) {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         self.chunks
@@ -610,6 +611,32 @@ mod tests {
         // Verify peer A's pieces are no longer in-flight
         assert!(!tracker.is_inflight(piece_a1));
         assert!(!tracker.is_inflight(piece_a2));
+    }
+
+    #[test]
+    fn test_into_chunks_requeues_piece_being_hashed() {
+        let file_infos = make_test_file_infos(1);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let acquire = |tracker: &mut PieceTracker| {
+            tracker.acquire_piece(AcquireRequest {
+                peer: peer(1),
+                peer_avg_time: None,
+                priority_pieces: std::iter::empty(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| true,
+            })
+        };
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(1));
+        let AcquireResult::Reserved(piece) = acquire(&mut tracker) else {
+            panic!("expected Reserved");
+        };
+        assert!(tracker.take_inflight(piece).is_some());
+
+        let mut tracker = PieceTracker::new(tracker.into_chunks());
+        let again = acquire(&mut tracker);
+        assert!(matches!(again, AcquireResult::Reserved(p) if p == piece));
     }
 
     #[test]

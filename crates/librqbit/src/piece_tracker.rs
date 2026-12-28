@@ -55,6 +55,8 @@ pub struct InflightPiece {
     pub restarts: u32,
     /// Since when its owner chokes us.
     pub choked_since: Option<Instant>,
+    /// Every chunk was asked for: a helper is of use only if the piece is late.
+    pub all_requested: bool,
 }
 
 impl InflightPiece {
@@ -202,7 +204,12 @@ impl PieceTracker {
                         && !self.no_helpers.contains(&piece)
                         && !info.is_downloaded_by(req.peer)
                         && info.helpers.len() < MAX_HELPERS
-                        && info.started.elapsed() >= help_after =>
+                        && info.started.elapsed()
+                            >= if info.all_requested {
+                                HELP_AFTER_MAX
+                            } else {
+                                help_after
+                            } =>
                 {
                     info.helpers.push(req.peer);
                     info.shared = true;
@@ -272,6 +279,7 @@ impl PieceTracker {
                 shared: false,
                 restarts: 0,
                 choked_since: None,
+                all_requested: false,
                 started: Instant::now(),
             },
         );
@@ -337,6 +345,7 @@ impl PieceTracker {
         info.helpers.retain(|h| *h != req.peer);
         info.started = Instant::now();
         info.choked_since = None;
+        info.all_requested = false;
 
         Some(AcquireResult::Stolen {
             piece,
@@ -393,6 +402,10 @@ impl PieceTracker {
     /// Returns the number of pieces released.
     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
         for info in self.inflight.values_mut() {
+            if !info.is_downloaded_by(peer) {
+                continue;
+            }
+            info.all_requested = false;
             info.helpers.retain(|h| *h != peer);
             if info.peer == peer && !info.helpers.is_empty() {
                 info.peer = info.helpers.remove(0);
@@ -421,20 +434,28 @@ impl PieceTracker {
     pub fn on_choked_by(&mut self, peer: PeerHandle) -> Vec<ValidPieceIndex> {
         let mut released = Vec::new();
         for (piece, info) in &mut self.inflight {
+            if !info.is_downloaded_by(peer) {
+                continue;
+            }
+            info.all_requested = false;
             if info.peer == peer && !info.helpers.is_empty() {
                 info.peer = info.helpers.remove(0);
                 info.choked_since = None;
             } else if let Some(i) = info.helpers.iter().position(|h| *h == peer) {
                 info.helpers.remove(i);
             } else {
-                if info.peer == peer {
-                    info.choked_since.get_or_insert_with(Instant::now);
-                }
+                info.choked_since.get_or_insert_with(Instant::now);
                 continue;
             }
             released.push(*piece);
         }
         released
+    }
+
+    pub fn on_all_requested(&mut self, piece: ValidPieceIndex) {
+        if let Some(info) = self.inflight.get_mut(&piece) {
+            info.all_requested = true;
+        }
     }
 
     pub fn on_unchoked_by(&mut self, peer: PeerHandle) {

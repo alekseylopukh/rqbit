@@ -7,6 +7,7 @@ mod e2e_holepunch;
 mod e2e_incoming;
 mod e2e_padded_files;
 mod e2e_pause_bitv;
+mod e2e_shared_pieces;
 mod e2e_stream;
 mod fake_peer;
 pub mod test_util;

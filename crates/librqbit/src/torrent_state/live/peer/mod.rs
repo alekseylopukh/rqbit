@@ -439,6 +439,14 @@ impl LivePeerState {
         true
     }
 
+    pub fn has_no_requests(&self) -> bool {
+        self.inflight_requests.is_empty()
+    }
+
+    pub fn is_requested(&self, chunk: &ChunkInfo) -> bool {
+        self.inflight_requests.contains(chunk)
+    }
+
     pub fn cancel_inflight_request(&mut self, chunk: &ChunkInfo) {
         if self.inflight_requests.remove(chunk) {
             let _ = self

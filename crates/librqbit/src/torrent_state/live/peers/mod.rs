@@ -1,7 +1,7 @@
 use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
 use dashmap::DashMap;
-use librqbit_core::lengths::ValidPieceIndex;
+use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
 use parking_lot::RwLock;
 
 use crate::{
@@ -134,6 +134,11 @@ impl PeerStates {
         live.seeder = seeder;
         self.stats.seeder_flag_changed(seeder);
         self.session_stats.seeder_flag_changed(seeder);
+    }
+
+    pub fn is_chunk_requested_from(&self, peer: PeerHandle, chunk: &ChunkInfo) -> bool {
+        self.with_live(peer, |live| live.is_requested(chunk))
+            .unwrap_or(false)
     }
 
     pub fn mark_peer_connecting(

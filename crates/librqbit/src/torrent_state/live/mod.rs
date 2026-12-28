@@ -178,6 +178,7 @@ const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 pub enum AddIncomingPeerResult {
     Added,
     AlreadyActive,
+    Banned,
     ConcurrencyLimitReached,
 }
 
@@ -431,6 +432,10 @@ impl TorrentStateLive {
                                 "peer already active, ignoring incoming connection"
                             );
                             return Ok(AddIncomingPeerResult::AlreadyActive);
+                        }
+                        peer::IncomingConnectionResult::Banned => {
+                            debug!(addr = %checked_peer.addr, "peer is banned");
+                            return Ok(AddIncomingPeerResult::Banned);
                         }
                     }
                 }
@@ -719,7 +724,8 @@ impl TorrentStateLive {
             .peers
             .with_peer_mut(addr, "punch", |p| match p.get_state() {
                 PeerState::Queued | PeerState::Dead => {
-                    if p.last_punch.is_some_and(|at| at.elapsed() < PUNCH_AGAIN)
+                    if p.banned
+                        || p.last_punch.is_some_and(|at| at.elapsed() < PUNCH_AGAIN)
                         || known && !self.punches.lock().take(MAX_PUNCHES)
                     {
                         return false;
@@ -1718,6 +1724,11 @@ impl PeerHandler {
 
         self.counters.errors.fetch_add(1, Ordering::Relaxed);
 
+        if pe.value().banned {
+            pe.value_mut().set_state(PeerState::Dead, peers);
+            return Ok(());
+        }
+
         if self.state.is_finished_and_no_active_streams() {
             debug!("torrent finished, not re-queueing");
             pe.value_mut().set_state(PeerState::NotNeeded, peers);
@@ -2599,6 +2610,7 @@ impl PeerHandler {
                         .get_pieces_mut()?
                         .mark_piece_hash_failed(chunk_info.piece_index);
                     state.new_pieces_notify.notify_waiters();
+                    state.peers.with_peer_mut(addr, "ban", |p| p.banned = true);
                     anyhow::bail!("i am probably a bogus peer. dying.")
                 }
             };

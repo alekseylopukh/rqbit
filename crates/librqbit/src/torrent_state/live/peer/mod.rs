@@ -37,6 +37,8 @@ pub(crate) struct Peer {
     /// The peer was told to connect to us at the same time as we connect to it.
     pub punching: bool,
     pub last_punch: Option<Instant>,
+    /// It alone sent a piece that failed the hash check: never talk to it again.
+    pub banned: bool,
 }
 
 impl Peer {
@@ -59,6 +61,7 @@ impl Peer {
             holepunch_relay: None,
             punching: false,
             last_punch: None,
+            banned: false,
         }
     }
 
@@ -69,6 +72,7 @@ impl Peer {
             holepunch_relay: None,
             punching: false,
             last_punch: None,
+            banned: false,
             stats: Default::default(),
             state: Default::default(),
         }
@@ -145,6 +149,8 @@ impl PeerState {
 pub enum IncomingConnectionResult {
     #[error("peer already active")]
     AlreadyActive,
+    #[error("peer sent bad data before")]
+    Banned,
 }
 
 impl Peer {
@@ -222,6 +228,9 @@ impl Peer {
         counters: &PeerStates,
         connection_kind: ConnectionKind,
     ) -> Result<(), IncomingConnectionResult> {
+        if self.banned {
+            return Err(IncomingConnectionResult::Banned);
+        }
         // Both sides connect when a hole is punched, and both must keep the same connection: the
         // one made by the side with the lower id.
         let replaces_ours = self.punching

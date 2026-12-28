@@ -487,3 +487,46 @@ async fn test_many_peers_are_not_dialled_at_once() -> anyhow::Result<()> {
     })
     .await
 }
+
+// Reconnecting starts 10 to 20 seconds after an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_no_reconnect_to_a_peer_that_sent_a_bad_piece() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let client = start_client(
+            &seed,
+            ClientOpts {
+                initial_peers: vec![listener.local_addr()?],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let (mut stream, local) = listener.accept().await?;
+        stream.read_exact(&mut [0; 68]).await?;
+        let handshake = handshake_bytes(client.info_hash, &peer_id(b"-FK0001-"));
+        stream.write_all(&handshake).await?;
+        let mut peer = FakePeer {
+            stream,
+            buf: Vec::new(),
+            local,
+        };
+        peer.bitfield(&[0b1111_0000]).await?;
+        peer.unchoke().await?;
+        while let Recv::Msg(m) = peer.recv(Duration::from_secs(5)).await {
+            if let Wire::Request(piece, begin, len) = m
+                && peer
+                    .piece(piece, begin, &vec![0; len as usize])
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+        }
+        drop(peer);
+        let again = timeout(Duration::from_secs(22), listener.accept()).await;
+        assert!(again.is_err(), "connected again");
+        Ok(())
+    })
+    .await
+}

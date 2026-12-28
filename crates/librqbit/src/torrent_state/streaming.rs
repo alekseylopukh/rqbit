@@ -109,6 +109,11 @@ impl TorrentStreams {
         Interleave { all: all.into() }.filter(move |p| seen.insert(*p))
     }
 
+    /// What the streams read soon.
+    pub(crate) fn windows(&self, lengths: &Lengths) -> Vec<Range<u32>> {
+        self.streams.iter().map(|s| s.window(lengths)).collect()
+    }
+
     /// What each stream reads later: from the end of its window to the end of its file.
     pub(crate) fn later_pieces(&self, lengths: &Lengths) -> Vec<Range<u32>> {
         self.streams
@@ -153,6 +158,8 @@ pub struct FileStream {
     stream_id: usize,
     file_id: usize,
     position: u64,
+    // Nothing was read since the start or the last seek.
+    sought: bool,
 
     // file params
     file_len: u64,
@@ -217,6 +224,11 @@ impl AsyncRead for FileStream {
         }));
         if !have {
             debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
+            if self.sought
+                && let Some(live) = self.torrent.live()
+            {
+                live.free_peers_for_stream(current.id);
+            }
             return Poll::Pending;
         }
 
@@ -281,6 +293,7 @@ impl AsyncSeek for FileStream {
         }
 
         self.as_mut().set_position(map_io_err!(new_pos.try_into())?);
+        self.sought = true;
         debug!(stream_id = self.stream_id, position = self.position, "seek");
         Ok(())
     }
@@ -371,6 +384,7 @@ impl ManagedTorrent {
             streams: streams.clone(),
             file_id,
             position: 0,
+            sought: true,
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
@@ -401,6 +415,7 @@ impl FileStream {
     }
 
     fn advance(&mut self, diff: u64) {
+        self.sought = false;
         self.set_position(self.position + diff)
     }
 

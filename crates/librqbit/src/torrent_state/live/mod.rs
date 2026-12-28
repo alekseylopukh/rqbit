@@ -1010,6 +1010,58 @@ impl TorrentStateLive {
             .last();
     }
 
+    /// A stream waits for this piece after a seek. Peers that have what it needs leave the pieces
+    /// that no stream reads soon, or a slow one would finish all it was asked for first.
+    pub(crate) fn free_peers_for_stream(&self, first: ValidPieceIndex) {
+        let windows = self.streams.windows(&self.lengths);
+        let Some(window) = windows.iter().find(|w| w.start == first.get()) else {
+            return;
+        };
+        let needed = match self.lock_read("untaken_urgent").get_pieces() {
+            Ok(pieces) => pieces.untaken_urgent(
+                window
+                    .clone()
+                    .filter_map(|p| self.lengths.validate_piece_index(p)),
+            ),
+            Err(_) => return,
+        };
+        if needed.is_empty() {
+            return;
+        }
+        let peers: Vec<_> = self
+            .peers
+            .states
+            .iter()
+            .filter(|p| {
+                p.get_live().is_some_and(|l| {
+                    needed
+                        .iter()
+                        .any(|n| l.bitfield.get(n.get_usize()).is_some_and(|b| *b))
+                })
+            })
+            .map(|p| *p.key())
+            .collect();
+        for peer in peers {
+            let left = match self.lock_write("leave_pieces").get_pieces_mut() {
+                Ok(pieces) => pieces.leave_pieces(peer, |p| {
+                    !windows.iter().any(|w| w.contains(&p.get()))
+                        // not while a chunk of it is being written
+                        && self.per_piece_locks[p.get_usize()].try_write().is_some()
+                }),
+                Err(_) => return,
+            };
+            if left.is_empty() {
+                continue;
+            }
+            self.peers.with_live_mut(peer, "cancel_left", |live| {
+                for piece in left {
+                    live.cancel_inflight_requests_for_piece(piece);
+                }
+            });
+        }
+        self.new_pieces_notify.notify_waiters();
+    }
+
     async fn task_send_pex_to_peer(
         self: Arc<Self>,
         this_peer_addr: SocketAddr,

@@ -69,6 +69,20 @@ impl InflightPiece {
         self.peer == peer || self.helpers.contains(&peer)
     }
 
+    /// The peer stops downloading the piece, a helper takes it over. False if there is nobody else.
+    fn leave(&mut self, peer: PeerHandle) -> bool {
+        self.all_requested = false;
+        if let Some(i) = self.helpers.iter().position(|h| *h == peer) {
+            self.helpers.remove(i);
+        } else if !self.helpers.is_empty() {
+            self.peer = self.helpers.remove(0);
+            self.choked_since = None;
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// Whether the peer may help with the piece or take it over.
     fn is_open_to(&self, peer: PeerHandle, lone_peers: &[PeerHandle]) -> bool {
         !self.is_downloaded_by(peer)
@@ -432,24 +446,13 @@ impl PieceTracker {
     /// unless a helper is downloading it: then the first helper owns it.
     /// Returns the number of pieces released.
     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
-        for info in self.inflight.values_mut() {
-            if !info.is_downloaded_by(peer) {
-                continue;
-            }
-            info.all_requested = false;
-            info.helpers.retain(|h| *h != peer);
-            if info.peer == peer && !info.helpers.is_empty() {
-                info.peer = info.helpers.remove(0);
-                info.choked_since = None;
-            }
-        }
-
         // Collect pieces to release (can't modify while iterating)
         let pieces_to_release: Vec<_> = self
             .inflight
-            .iter()
-            .filter(|(_, info)| info.peer == peer)
-            .map(|(p, _)| *p)
+            .iter_mut()
+            .filter_map(|(p, info)| {
+                (info.is_downloaded_by(peer) && !info.leave(peer)).then_some(*p)
+            })
             .collect();
 
         let count = pieces_to_release.len();
@@ -460,6 +463,27 @@ impl PieceTracker {
         count
     }
 
+    /// The peer stops downloading those of its pieces that `may_leave` picks. Returns them.
+    pub fn leave_pieces(
+        &mut self,
+        peer: PeerHandle,
+        may_leave: impl Fn(ValidPieceIndex) -> bool,
+    ) -> Vec<ValidPieceIndex> {
+        let left: Vec<_> = self
+            .inflight
+            .iter()
+            .filter(|(p, info)| info.is_downloaded_by(peer) && may_leave(**p))
+            .map(|(p, _)| *p)
+            .collect();
+        for piece in &left {
+            if !self.inflight.get_mut(piece).unwrap().leave(peer) {
+                self.inflight.remove(piece);
+                self.requeue(*piece);
+            }
+        }
+        left
+    }
+
     /// A peer choked us: it stops helping, and leaves the pieces that a helper can take over.
     /// Returns the pieces it no longer downloads.
     pub fn on_choked_by(&mut self, peer: PeerHandle) -> Vec<ValidPieceIndex> {
@@ -468,17 +492,11 @@ impl PieceTracker {
             if !info.is_downloaded_by(peer) {
                 continue;
             }
-            info.all_requested = false;
-            if info.peer == peer && !info.helpers.is_empty() {
-                info.peer = info.helpers.remove(0);
-                info.choked_since = None;
-            } else if let Some(i) = info.helpers.iter().position(|h| *h == peer) {
-                info.helpers.remove(i);
+            if info.leave(peer) {
+                released.push(*piece);
             } else {
                 info.choked_since.get_or_insert_with(Instant::now);
-                continue;
             }
-            released.push(*piece);
         }
         released
     }
@@ -498,6 +516,18 @@ impl PieceTracker {
     }
 
     // === QUERIES ===
+
+    /// Which of the first [`URGENT_PIECES`] missing ones among `pieces` nobody downloads.
+    pub fn untaken_urgent(
+        &self,
+        pieces: impl Iterator<Item = ValidPieceIndex>,
+    ) -> Vec<ValidPieceIndex> {
+        pieces
+            .filter(|p| !self.chunks.is_piece_have(*p))
+            .take(URGENT_PIECES)
+            .filter(|p| !self.inflight.contains_key(p) && !self.hashing.contains(p))
+            .collect()
+    }
 
     /// Get the inflight info for a piece, if it's currently being downloaded.
     pub fn get_inflight(&self, piece: ValidPieceIndex) -> Option<&InflightPiece> {

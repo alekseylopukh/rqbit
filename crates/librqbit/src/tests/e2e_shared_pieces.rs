@@ -140,12 +140,13 @@ async fn test_peers_that_share_pieces_send_little_twice() -> anyhow::Result<()> 
 }
 
 // A peer has up to 2 MB of requests: after a seek it has to forget those for the old position, but
-// not while another stream still reads there.
+// not while another stream still reads there, nor when it only moves on in what it reads soon.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_a_seek_drops_requests_for_the_old_position_only() -> anyhow::Result<()> {
     const PIECE: usize = 256 << 10;
     const FAR: usize = 48 << 20;
-    for keep_old_stream in [false, true] {
+    const NEAR: usize = 8 << 20;
+    for (to, keep_old_stream) in [(FAR, false), (FAR, true), (NEAR, false)] {
         let swarm = Swarm::new(64 << 20, PIECE as u32, &[1 << 20]).await?;
         let (_client, handle) = swarm.client().await?;
         let mut stream = handle.clone().stream(0).await?;
@@ -160,11 +161,11 @@ async fn test_a_seek_drops_requests_for_the_old_position_only() -> anyhow::Resul
             None
         };
         let before = swarm.sent();
-        stream.seek(std::io::SeekFrom::Start(FAR as u64)).await?;
+        stream.seek(std::io::SeekFrom::Start(to as u64)).await?;
         timeout(Duration::from_secs(10), stream.read_exact(&mut byte)).await??;
-        assert_eq!(byte[0], swarm.content[FAR]);
+        assert_eq!(byte[0], swarm.content[to]);
         let sent = swarm.sent() - before;
-        if keep_old_stream {
+        if keep_old_stream || to == NEAR {
             assert!(sent > 3 << 19, "the old requests were cancelled: {sent}");
         } else {
             assert!(sent < 1 << 20, "{sent} bytes sent before the piece");

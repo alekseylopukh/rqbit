@@ -158,7 +158,7 @@ pub struct FileStream {
     stream_id: usize,
     file_id: usize,
     position: u64,
-    // Nothing was read since the start or the last seek.
+    // Nothing was read since the start or the last seek out of the window.
     sought: bool,
 
     // file params
@@ -292,8 +292,10 @@ impl AsyncSeek for FileStream {
             ));
         }
 
-        self.as_mut().set_position(map_io_err!(new_pos.try_into())?);
-        self.sought = true;
+        let new_pos = map_io_err!(new_pos.try_into())?;
+        let window = self.position..self.position + PER_STREAM_BUF_DEFAULT;
+        self.sought |= !window.contains(&new_pos);
+        self.as_mut().set_position(new_pos);
         debug!(stream_id = self.stream_id, position = self.position, "seek");
         Ok(())
     }

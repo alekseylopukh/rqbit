@@ -1733,7 +1733,7 @@ impl PeerHandler {
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
-                    may_help: !self.state.shared.options.lone_peers.contains(&self.addr),
+                    lone_peers: &self.state.shared.options.lone_peers,
                     priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
                     file_priorities,
                     file_infos: &self.state.metadata.file_infos,

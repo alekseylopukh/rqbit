@@ -287,7 +287,7 @@ pub struct AddTorrentOptions {
     /// Initial peers to start of with.
     pub initial_peers: Option<Vec<SocketAddr>>,
 
-    /// Peers that never help with a piece another peer downloads, such as local web seeds that
+    /// Those of the peers that never share a piece with each other, such as local web seeds that
     /// all read from the same server.
     #[serde(default)]
     pub lone_peers: Vec<SocketAddr>,

@@ -1,6 +1,7 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, num::NonZeroU32, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
+use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use librqbit_dualstack_sockets::ConnectOpts;
 use librqbit_utp::{BindDevice, UtpSocketUdp};
 use serde::Serialize;
@@ -127,8 +128,14 @@ gen_stats!(ConnectStatsAtomic ConnectStatsSnapshot, [], [
     utp PerFamilyAtomic PerFamilySnapshot
 ]);
 
+/// New outgoing connections: each takes an entry in the tables of a home router, and most of the
+/// addresses are dead.
+const DIALS_PER_SECOND: NonZeroU32 = NonZeroU32::new(30).unwrap();
+const DIALS_AT_ONCE: NonZeroU32 = NonZeroU32::new(30).unwrap();
+
 #[derive(Debug)]
 pub(crate) struct StreamConnector {
+    dial_limiter: DefaultDirectRateLimiter,
     proxy_config: Option<SocksProxyConfig>,
     enable_tcp: bool,
     bind_device: Option<BindDevice>,
@@ -159,6 +166,9 @@ impl StreamConnector {
         }
 
         Ok(Self {
+            dial_limiter: RateLimiter::direct(
+                Quota::per_second(DIALS_PER_SECOND).allow_burst(DIALS_AT_ONCE),
+            ),
             proxy_config: config.socks_proxy_config,
             enable_tcp: config.enable_tcp,
             utp_socket: config.utp_socket,
@@ -169,6 +179,11 @@ impl StreamConnector {
             #[cfg(test)]
             only_punched: Default::default(),
         })
+    }
+
+    /// Wait for the turn to connect to one more peer.
+    pub async fn wait_to_dial(&self) {
+        self.dial_limiter.until_ready().await;
     }
 
     pub fn can_punch(&self) -> bool {

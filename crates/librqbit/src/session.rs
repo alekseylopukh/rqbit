@@ -1634,7 +1634,18 @@ impl Session {
             None
         } else {
             self.dht.as_ref().map(|dht| {
-                dht.get_peers(info_hash, if announce { self.announce_port } else { None })
+                let session = Arc::downgrade(self);
+                dht.get_peers(
+                    info_hash,
+                    if announce { self.announce_port } else { None },
+                    Arc::new(move || {
+                        const ENOUGH: u32 = 40;
+                        session
+                            .upgrade()
+                            .and_then(|s| s.get(info_hash.into())?.live())
+                            .is_some_and(|l| l.stats_snapshot().peer_stats.live >= ENOUGH)
+                    }),
+                )
             })
         };
 
@@ -1761,13 +1772,7 @@ impl Session {
                         info_bytes.0,
                     )?,
                     peer_rx: rx,
-                    seen_peers: {
-                        let seen = seen.into_iter().collect_vec();
-                        for peer in &seen {
-                            trace!(?peer, "seen")
-                        }
-                        seen
-                    },
+                    seen_peers: seen,
                 })
             }
             ReadMetainfoResult::ChannelClosed { .. } => {

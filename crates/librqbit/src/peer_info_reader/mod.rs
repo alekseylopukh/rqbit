@@ -30,6 +30,7 @@ use crate::{
     stream_connect::{ConnectionKind, StreamConnector},
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_metainfo_from_peer(
     addr: SocketAddr,
     peer_id: Id20,
@@ -38,6 +39,7 @@ pub(crate) async fn read_metainfo_from_peer(
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
+    alive: Arc<Mutex<Vec<SocketAddr>>>,
 ) -> anyhow::Result<TorrentAndInfoBytes> {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel::<
         Result<(TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned), bencode::DeserializeError>,
@@ -50,6 +52,7 @@ pub(crate) async fn read_metainfo_from_peer(
         result_tx: Mutex::new(Some(result_tx)),
         locked: RwLock::new(None),
         client_name_and_version,
+        alive,
     };
     let connection = PeerConnection::new(
         addr,
@@ -160,6 +163,7 @@ struct Handler {
     >,
     locked: RwLock<Option<HandlerLocked>>,
     client_name_and_version: String,
+    alive: Arc<Mutex<Vec<SocketAddr>>>,
 }
 
 impl PeerConnectionHandler for Handler {
@@ -172,6 +176,7 @@ impl PeerConnectionHandler for Handler {
     }
 
     fn on_handshake(&self, handshake: Handshake, _kind: ConnectionKind) -> anyhow::Result<()> {
+        self.alive.lock().push(self.addr);
         if !handshake.supports_extended() {
             anyhow::bail!(
                 "this peer does not support extended handshaking, which is a prerequisite to download metadata"

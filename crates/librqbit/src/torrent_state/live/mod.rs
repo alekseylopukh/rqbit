@@ -45,7 +45,7 @@ pub mod stats;
 
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::{
@@ -171,12 +171,47 @@ impl TorrentStateLocked {
     }
 }
 
+const REPLACE_PEERS_EVERY: Duration = Duration::from_secs(30);
+
 const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 
 pub enum AddIncomingPeerResult {
     Added,
     AlreadyActive,
+    Banned,
     ConcurrencyLimitReached,
+}
+
+/// Peers to connect to: those that failed the fewest times first, then in the order they came.
+#[derive(Default)]
+struct DialQueue {
+    peers: BTreeMap<(u32, u64), SocketAddr>,
+    next: u64,
+}
+
+impl DialQueue {
+    fn push(&mut self, failures: u32, addr: SocketAddr) {
+        self.peers.insert((failures, self.next), addr);
+        self.next += 1;
+    }
+
+    fn push_all(&mut self, new: &mut UnboundedReceiver<SocketAddr>, peers: &PeerStates) {
+        while let Ok(addr) = new.try_recv() {
+            self.push(peers.failures(addr), addr);
+        }
+    }
+
+    fn pop(&mut self) -> Option<SocketAddr> {
+        self.peers.pop_first().map(|(_, addr)| addr)
+    }
+
+    fn best_never_failed(&self) -> bool {
+        matches!(self.peers.first_key_value(), Some(((0, _), _)))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
 }
 
 pub struct TorrentStateLive {
@@ -407,6 +442,10 @@ impl TorrentStateLive {
                                 "peer already active, ignoring incoming connection"
                             );
                             return Ok(AddIncomingPeerResult::AlreadyActive);
+                        }
+                        peer::IncomingConnectionResult::Banned => {
+                            debug!(addr = %checked_peer.addr, "peer is banned");
+                            return Ok(AddIncomingPeerResult::Banned);
                         }
                     }
                 }
@@ -695,7 +734,8 @@ impl TorrentStateLive {
             .peers
             .with_peer_mut(addr, "punch", |p| match p.get_state() {
                 PeerState::Queued | PeerState::Dead => {
-                    if p.last_punch.is_some_and(|at| at.elapsed() < PUNCH_AGAIN)
+                    if p.banned
+                        || p.last_punch.is_some_and(|at| at.elapsed() < PUNCH_AGAIN)
                         || known && !self.punches.lock().take(MAX_PUNCHES)
                     {
                         return false;
@@ -722,13 +762,43 @@ impl TorrentStateLive {
         );
     }
 
+    /// Every slot is taken: free some for peers that were never tried.
+    fn drop_useless_peers(&self) {
+        const MAX_DROPPED: usize = 4;
+        const SILENT_FOR: Duration = Duration::from_secs(120);
+        if self.is_finished_and_no_active_streams() {
+            return;
+        }
+        for tx in self.peers.useless(SILENT_FOR).iter().take(MAX_DROPPED) {
+            let e = anyhow::anyhow!("sent nothing for long, another peer gets its slot");
+            let _ = tx.send(WriterRequest::Disconnect(Err(e)));
+        }
+    }
+
     async fn task_peer_adder(
         self: Arc<Self>,
         mut peer_queue_rx: UnboundedReceiver<SocketAddr>,
     ) -> crate::Result<()> {
         let state = self;
+        let mut queue = DialQueue::default();
         loop {
-            let addr = peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?;
+            if queue.is_empty() {
+                let addr = peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?;
+                queue.push(state.peers.failures(addr), addr);
+            }
+            // the address is chosen after the wait: better ones may come meanwhile
+            let permit = loop {
+                let permit = state.peer_semaphore.clone().acquire_owned();
+                let permit = tokio::time::timeout(REPLACE_PEERS_EVERY, permit).await;
+                queue.push_all(&mut peer_queue_rx, &state.peers);
+                match permit {
+                    Ok(permit) => break permit?,
+                    // not for one that failed before: useless ones come back as such
+                    Err(_) if queue.best_never_failed() => state.drop_useless_peers(),
+                    Err(_) => {}
+                }
+            };
+            let Some(addr) = queue.pop() else { continue };
             if state.shared.options.disable_upload() && state.is_finished_and_no_active_streams() {
                 debug!(?addr, "ignoring peer as we are finished");
                 state.peers.mark_peer_not_needed(addr);
@@ -745,7 +815,7 @@ impl TorrentStateLive {
                 continue;
             }
 
-            let permit = state.peer_semaphore.clone().acquire_owned().await?;
+            state.shared.connector.wait_to_dial().await;
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),
                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
@@ -1008,6 +1078,58 @@ impl TorrentStateLive {
             .map(|socket_addr| self.peer_queue_tx.send(socket_addr))
             .take_while(|r| r.is_ok())
             .last();
+    }
+
+    /// A stream waits for this piece after a seek. Peers that have what it needs leave the pieces
+    /// that no stream reads soon, or a slow one would finish all it was asked for first.
+    pub(crate) fn free_peers_for_stream(&self, first: ValidPieceIndex) {
+        let windows = self.streams.windows(&self.lengths);
+        let Some(window) = windows.iter().find(|w| w.start == first.get()) else {
+            return;
+        };
+        let needed = match self.lock_read("untaken_urgent").get_pieces() {
+            Ok(pieces) => pieces.untaken_urgent(
+                window
+                    .clone()
+                    .filter_map(|p| self.lengths.validate_piece_index(p)),
+            ),
+            Err(_) => return,
+        };
+        if needed.is_empty() {
+            return;
+        }
+        let peers: Vec<_> = self
+            .peers
+            .states
+            .iter()
+            .filter(|p| {
+                p.get_live().is_some_and(|l| {
+                    needed
+                        .iter()
+                        .any(|n| l.bitfield.get(n.get_usize()).is_some_and(|b| *b))
+                })
+            })
+            .map(|p| *p.key())
+            .collect();
+        for peer in peers {
+            let left = match self.lock_write("leave_pieces").get_pieces_mut() {
+                Ok(pieces) => pieces.leave_pieces(peer, |p| {
+                    !windows.iter().any(|w| w.contains(&p.get()))
+                        // not while a chunk of it is being written
+                        && self.per_piece_locks[p.get_usize()].try_write().is_some()
+                }),
+                Err(_) => return,
+            };
+            if left.is_empty() {
+                continue;
+            }
+            self.peers.with_live_mut(peer, "cancel_left", |live| {
+                for piece in left {
+                    live.cancel_inflight_requests_for_piece(piece);
+                }
+            });
+        }
+        self.new_pieces_notify.notify_waiters();
     }
 
     async fn task_send_pex_to_peer(
@@ -1612,6 +1734,11 @@ impl PeerHandler {
 
         self.counters.errors.fetch_add(1, Ordering::Relaxed);
 
+        if pe.value().banned {
+            pe.value_mut().set_state(PeerState::Dead, peers);
+            return Ok(());
+        }
+
         if self.state.is_finished_and_no_active_streams() {
             debug!("torrent finished, not re-queueing");
             pe.value_mut().set_state(PeerState::NotNeeded, peers);
@@ -1716,6 +1843,7 @@ impl PeerHandler {
         // Steal info to process after releasing the peer lock
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
 
+        let speeds = self.state.peers.speeds();
         let result = self
             .state
             .peers
@@ -1733,8 +1861,10 @@ impl PeerHandler {
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
+                    speeds: &speeds,
                     lone_peers: &self.state.shared.options.lone_peers,
                     priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
+                    later_pieces: &self.state.streams.later_pieces(&self.state.lengths),
                     file_priorities,
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
@@ -2490,6 +2620,10 @@ impl PeerHandler {
                         .get_pieces_mut()?
                         .mark_piece_hash_failed(chunk_info.piece_index);
                     state.new_pieces_notify.notify_waiters();
+                    // a lone peer may be the only one with the other pieces
+                    if !state.shared.options.lone_peers.contains(&addr) {
+                        state.peers.with_peer_mut(addr, "ban", |p| p.banned = true);
+                    }
                     anyhow::bail!("i am probably a bogus peer. dying.")
                 }
             };
@@ -2573,12 +2707,6 @@ impl PeerHandler {
         self.lock_flow_control("is_choked").i_am_choked
     }
 
-    fn requested_inflight_count(&self) -> Option<usize> {
-        self.state
-            .peers
-            .with_live(self.addr, |live| live.requested_inflight_count())
-    }
-
     fn can_send_request(&self) -> bool {
         let (i_am_choked, request_window) = {
             let flow = self.lock_flow_control("can_send_request");
@@ -2589,8 +2717,10 @@ impl PeerHandler {
             return false;
         }
 
-        self.requested_inflight_count()
-            .is_some_and(|requested| requested < request_window)
+        self.state
+            .peers
+            .with_live(self.addr, |live| live.has_request_slot(request_window))
+            .unwrap_or(false)
     }
 
     fn lock_flow_control(
@@ -2620,4 +2750,22 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     }
 
     Some(client_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peers_that_failed_least_are_dialled_first() {
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut queue = DialQueue::default();
+        for (failures, port) in [(1, 1), (0, 2), (3, 3), (0, 4)] {
+            queue.push(failures, addr(port));
+        }
+        let order: Vec<_> = std::iter::from_fn(|| queue.pop())
+            .map(|a| a.port())
+            .collect();
+        assert_eq!(order, [2, 4, 1, 3]);
+    }
 }

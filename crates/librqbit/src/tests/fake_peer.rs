@@ -20,13 +20,13 @@ use librqbit_core::Id20;
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     time::timeout,
 };
 
 use crate::{
-    AddTorrent, AddTorrentOptions, ConnectionOptions, CreateTorrentOptions, ListenerOptions,
-    Session, SessionOptions, create_torrent,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, CreateTorrentOptions,
+    ListenerOptions, Session, SessionOptions, create_torrent,
     limits::LimitsConfig,
     spawn_utils::BlockingSpawner,
     tests::test_util::{create_default_random_dir_with_torrents, setup_test_logging},
@@ -122,6 +122,28 @@ impl FakePeer {
             .context("no handshake reply")?
             .context("handshake reply")?;
         anyhow::ensure!(&reply[28..48] == info_hash.0.as_slice(), "wrong info hash");
+        Ok(p)
+    }
+
+    /// The next connection to `listener`, as a peer that has every piece.
+    pub(super) async fn accept_seeding(
+        listener: &TcpListener,
+        info_hash: Id20,
+    ) -> anyhow::Result<Self> {
+        let (mut stream, local) = timeout(Duration::from_secs(30), listener.accept())
+            .await
+            .context("no connection")??;
+        stream.read_exact(&mut [0; 68]).await?;
+        stream
+            .write_all(&handshake_bytes(info_hash, &peer_id(b"-FK0001-")))
+            .await?;
+        let mut p = Self {
+            stream,
+            buf: Vec::new(),
+            local,
+        };
+        p.bitfield(&[0b1111_0000]).await?;
+        p.unchoke().await?;
         Ok(p)
     }
 
@@ -396,6 +418,8 @@ pub(super) async fn start_seeder(opts: SeederOpts) -> anyhow::Result<Fixture> {
 pub(super) struct ClientOpts {
     pub(super) listen: bool,
     pub(super) initial_peers: Vec<SocketAddr>,
+    pub(super) lone_peers: Vec<SocketAddr>,
+    pub(super) peer_limit: Option<usize>,
 }
 
 /// A client downloading the torrent of `seed` into an empty folder.
@@ -421,6 +445,8 @@ pub(super) async fn start_client(seed: &Fixture, opts: ClientOpts) -> anyhow::Re
             Some(AddTorrentOptions {
                 paused: false,
                 initial_peers: (!opts.initial_peers.is_empty()).then_some(opts.initial_peers),
+                lone_peers: opts.lone_peers,
+                peer_limit: opts.peer_limit,
                 ..Default::default()
             }),
         )
@@ -457,6 +483,209 @@ async fn test_fake_peer_downloads_a_block_from_a_seeder() -> anyhow::Result<()> 
         assert_eq!((pieces[0].0, pieces[0].1), (1, BLOCK));
         assert_eq!(pieces[0].2, seed.block(1, BLOCK, BLOCK));
         assert_eq!(uploaded(&seed), BLOCK as u64);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_many_peers_are_not_dialled_at_once() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let silent = (0..100)
+            .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let client = start_client(
+            &seed,
+            ClientOpts {
+                initial_peers: silent
+                    .iter()
+                    .map(|l| l.local_addr())
+                    .collect::<Result<_, _>>()?,
+                ..Default::default()
+            },
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let dialled = client.session.stats_snapshot().connections.tcp.v4.attempts;
+        assert!((30..80).contains(&dialled), "{dialled}");
+        Ok(())
+    })
+    .await
+}
+
+// Reconnecting starts 10 to 20 seconds after an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_no_reconnect_to_a_peer_that_sent_a_bad_piece() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let client = start_client(
+            &seed,
+            ClientOpts {
+                initial_peers: vec![listener.local_addr()?],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let mut peer = FakePeer::accept_seeding(&listener, client.info_hash).await?;
+        while let Recv::Msg(m) = peer.recv(Duration::from_secs(5)).await {
+            if let Wire::Request(piece, begin, len) = m
+                && peer
+                    .piece(piece, begin, &vec![0; len as usize])
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+        }
+        drop(peer);
+        let again = timeout(Duration::from_secs(22), listener.accept()).await;
+        assert!(again.is_err(), "connected again");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_lone_peer_with_a_bad_piece_delivers_the_others() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let client = start_client(
+            &seed,
+            ClientOpts {
+                initial_peers: vec![addr],
+                lone_peers: vec![addr],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let mut peer = FakePeer::accept_seeding(&listener, client.info_hash).await?;
+        while let Recv::Msg(m) = peer.recv(Duration::from_secs(5)).await {
+            if let Wire::Request(0, begin, len) = m {
+                peer.piece(0, begin, &vec![0; len as usize]).await?;
+            }
+        }
+        drop(peer);
+
+        let mut peer = FakePeer::accept_seeding(&listener, client.info_hash).await?;
+        while client.handle.stats().progress_bytes < ((PIECES - 1) * PIECE_LEN) as u64 {
+            match peer.recv(Duration::from_millis(100)).await {
+                Recv::Msg(Wire::Request(piece, begin, len)) if piece != 0 => {
+                    peer.piece(piece, begin, seed.block(piece, begin, len))
+                        .await?
+                }
+                Recv::Closed => bail!("closed"),
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_free_slot_goes_to_a_peer_that_never_failed() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let failing = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let fresh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let client = start_client(
+            &seed,
+            ClientOpts {
+                initial_peers: vec![failing.local_addr()?],
+                peer_limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let live = client.handle.live().context("not live")?;
+        drop(failing.accept().await?);
+
+        live.add_peer_if_not_seen(busy.local_addr()?)?;
+        let mut peer = FakePeer::accept_seeding(&busy, client.info_hash).await?;
+        // the failed one comes back after 10 to 20 seconds
+        for _ in 0..22 {
+            peer.send_raw(&[0; 4]).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        live.add_peer_if_not_seen(fresh.local_addr()?)?;
+        drop(peer);
+        tokio::select! {
+            _ = failing.accept() => bail!("the failed one was first"),
+            r = timeout(Duration::from_secs(10), fresh.accept()) => { r??; }
+        }
+        // it was waiting for the slot too
+        timeout(Duration::from_secs(20), failing.accept()).await??;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_peers_known_to_be_alive_are_handed_on_first() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let silent = (0..20)
+            .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut peers = silent
+            .iter()
+            .map(|l| l.local_addr())
+            .collect::<Result<Vec<_>, _>>()?;
+        let alive = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let sender = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        peers.extend([alive.local_addr()?, sender.local_addr()?]);
+
+        let dir = TempDir::with_prefix("rqbit_fake_peer_client")?;
+        let session = Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                connect: Some(ConnectionOptions::default()),
+                ipv4_only: true,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let magnet = format!("magnet:?xt=urn:btih:{}", seed.info_hash.as_string());
+        let listed = session.add_torrent(
+            AddTorrent::from_url(magnet),
+            Some(AddTorrentOptions {
+                list_only: true,
+                initial_peers: Some(peers),
+                ..Default::default()
+            }),
+        );
+        let serve = async {
+            let mut peer = FakePeer::accept_seeding(&alive, seed.info_hash).await?;
+            // what comes after the handshake shows that ours was read
+            anyhow::ensure!(matches!(
+                peer.recv(Duration::from_secs(5)).await,
+                Recv::Msg(_)
+            ));
+            let (mut from, _) = sender.accept().await?;
+            let mut to = TcpStream::connect(seed.addr()).await?;
+            let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+            drop(peer);
+            anyhow::Ok(())
+        };
+        let (listed, served) = tokio::join!(listed, serve);
+        served?;
+        let AddTorrentResponse::ListOnly(listed) = listed? else {
+            bail!("not a list");
+        };
+        assert_eq!(listed.seen_peers.len(), 22);
+        assert_eq!(
+            listed.seen_peers[..2],
+            [sender.local_addr()?, alive.local_addr()?]
+        );
         Ok(())
     })
     .await

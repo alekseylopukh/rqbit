@@ -248,6 +248,10 @@ impl ChunkTracker {
             .filter_map(|id| self.lengths.validate_piece_index(id))
     }
 
+    pub(crate) fn is_piece_queued(&self, id: ValidPieceIndex) -> bool {
+        self.queue_pieces[id.get_usize()]
+    }
+
     pub(crate) fn is_piece_have(&self, id: ValidPieceIndex) -> bool {
         self.have.as_slice()[id.get() as usize]
     }
@@ -258,6 +262,16 @@ impl ChunkTracker {
             .get(chunk.absolute_index as usize)
             .map(|b| *b)
             .unwrap_or_default()
+    }
+
+    /// Whether some of a piece that we don't have yet is here, unchecked.
+    pub fn has_chunks_of(&self, id: ValidPieceIndex) -> bool {
+        self.chunk_status[self.lengths.chunk_range(id)].any()
+    }
+
+    /// Queue a piece in progress again, keeping the chunks that are here.
+    pub fn requeue_piece(&mut self, id: ValidPieceIndex) {
+        self.queue_pieces.set(id.get_usize(), true);
     }
 
     pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {

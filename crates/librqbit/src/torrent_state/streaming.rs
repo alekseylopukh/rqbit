@@ -1,6 +1,7 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::SeekFrom,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -39,12 +40,21 @@ impl StreamState {
     }
 
     fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
+        self.window(lengths)
+            .filter_map(|i| lengths.validate_piece_index(i))
+    }
+
+    fn window(&self, lengths: &Lengths) -> Range<u32> {
         let start = self.file_abs_offset + self.position;
         let end = (start + PER_STREAM_BUF_DEFAULT).min(self.file_abs_offset + self.file_len);
-        let dpl = lengths.default_piece_length();
-        let start_id = (start / dpl as u64).try_into().unwrap();
-        let end_id = end.div_ceil(dpl as u64).try_into().unwrap();
-        (start_id..end_id).filter_map(|i| lengths.validate_piece_index(i))
+        let dpl = lengths.default_piece_length() as u64;
+        (start / dpl).try_into().unwrap()..end.div_ceil(dpl).try_into().unwrap()
+    }
+
+    fn behind_window(&self, lengths: &Lengths) -> Range<u32> {
+        let end =
+            (self.file_abs_offset + self.file_len).div_ceil(lengths.default_piece_length() as u64);
+        self.window(lengths).end..end.try_into().unwrap()
     }
 }
 
@@ -95,7 +105,21 @@ impl TorrentStreams {
         use rand::seq::SliceRandom;
         all.shuffle(&mut rand::rng());
 
-        Interleave { all: all.into() }
+        let mut seen = HashSet::new();
+        Interleave { all: all.into() }.filter(move |p| seen.insert(*p))
+    }
+
+    /// What the streams read soon.
+    pub(crate) fn windows(&self, lengths: &Lengths) -> Vec<Range<u32>> {
+        self.streams.iter().map(|s| s.window(lengths)).collect()
+    }
+
+    /// What each stream reads later: from the end of its window to the end of its file.
+    pub(crate) fn later_pieces(&self, lengths: &Lengths) -> Vec<Range<u32>> {
+        self.streams
+            .iter()
+            .map(|s| s.behind_window(lengths))
+            .collect()
     }
 
     pub(crate) fn wake_streams_on_piece_completed(
@@ -134,6 +158,8 @@ pub struct FileStream {
     stream_id: usize,
     file_id: usize,
     position: u64,
+    // Nothing was read since the start or the last seek out of the window.
+    sought: bool,
 
     // file params
     file_len: u64,
@@ -198,6 +224,11 @@ impl AsyncRead for FileStream {
         }));
         if !have {
             debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
+            if self.sought
+                && let Some(live) = self.torrent.live()
+            {
+                live.free_peers_for_stream(current.id);
+            }
             return Poll::Pending;
         }
 
@@ -261,7 +292,10 @@ impl AsyncSeek for FileStream {
             ));
         }
 
-        self.as_mut().set_position(map_io_err!(new_pos.try_into())?);
+        let new_pos = map_io_err!(new_pos.try_into())?;
+        let window = self.position..self.position + PER_STREAM_BUF_DEFAULT;
+        self.sought |= !window.contains(&new_pos);
+        self.as_mut().set_position(new_pos);
         debug!(stream_id = self.stream_id, position = self.position, "seek");
         Ok(())
     }
@@ -352,6 +386,7 @@ impl ManagedTorrent {
             streams: streams.clone(),
             file_id,
             position: 0,
+            sought: true,
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
@@ -382,6 +417,7 @@ impl FileStream {
     }
 
     fn advance(&mut self, diff: u64) {
+        self.sought = false;
         self.set_position(self.position + diff)
     }
 
@@ -397,5 +433,38 @@ impl FileStream {
 
     pub fn len(&self) -> u64 {
         self.file_len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIECE: u64 = 4 << 20;
+
+    fn stream_at(streams: &TorrentStreams, position: u64) {
+        streams.streams.insert(
+            streams.next_id(),
+            StreamState {
+                file_id: 0,
+                file_len: PIECE * 20,
+                file_abs_offset: 0,
+                position,
+                waker: None,
+            },
+        );
+    }
+
+    #[test]
+    fn streams_at_the_same_position_yield_a_piece_once() {
+        let lengths = Lengths::new(PIECE * 20, PIECE as u32).unwrap();
+        let streams = TorrentStreams::default();
+        stream_at(&streams, PIECE);
+        stream_at(&streams, PIECE);
+        let pieces: Vec<_> = streams
+            .iter_next_pieces(&lengths)
+            .map(|p| p.get())
+            .collect();
+        assert_eq!(pieces, (1..9).collect::<Vec<_>>());
     }
 }

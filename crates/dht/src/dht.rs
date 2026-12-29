@@ -200,6 +200,28 @@ struct RecursiveRequest<C: RecursiveRequestCallbacks> {
     callbacks: C,
 }
 
+/// Whether more peers are of little use now.
+pub type EnoughPeers = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Wait between two lookups, after one that asked `nodes` nodes of the routing table.
+async fn wait_to_requery(nodes: usize, enough_peers: &EnoughPeers) {
+    // Nodes forget what was announced to them after about half an hour.
+    const MAX_SKIPPED: usize = 9;
+    match nodes {
+        0 => tokio::time::sleep(Duration::from_secs(1)).await,
+        n if n < 8 => tokio::time::sleep(REQUERY_INTERVAL / 8 * (n as u32)).await,
+        _ => {
+            tokio::time::sleep(REQUERY_INTERVAL).await;
+            for _ in 0..MAX_SKIPPED {
+                if !enough_peers() {
+                    break;
+                }
+                tokio::time::sleep(REQUERY_INTERVAL).await;
+            }
+        }
+    }
+}
+
 pub struct RequestPeersStream {
     rx: tokio::sync::mpsc::UnboundedReceiver<SocketAddr>,
     cancel_join_handle_v4: tokio::task::JoinHandle<()>,
@@ -207,7 +229,12 @@ pub struct RequestPeersStream {
 }
 
 impl RequestPeersStream {
-    fn new(dht: Arc<DhtState>, info_hash: Id20, announce_port: Option<u16>) -> Self {
+    fn new(
+        dht: Arc<DhtState>,
+        info_hash: Id20,
+        announce_port: Option<u16>,
+        enough_peers: EnoughPeers,
+    ) -> Self {
         let (peer_tx, peer_rx) = unbounded_channel();
         let make = |is_v4: bool, dht: Arc<DhtState>, peer_tx: UnboundedSender<SocketAddr>| {
             let (node_tx, node_rx) = unbounded_channel();
@@ -228,7 +255,7 @@ impl RequestPeersStream {
                     announce_port,
                 },
             });
-            rp.request_peers_forever(node_rx, is_v4)
+            rp.request_peers_forever(node_rx, is_v4, enough_peers.clone())
         };
 
         let v4 = make(true, dht.clone(), peer_tx.clone());
@@ -343,6 +370,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
         self: &Arc<Self>,
         mut node_rx: tokio::sync::mpsc::UnboundedReceiver<(Option<Id20>, SocketAddr, usize)>,
         is_v4: bool,
+        enough_peers: EnoughPeers,
     ) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         spawn(
@@ -350,22 +378,20 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
             "get_peers",
             async move {
                 let this = &this;
-                // Looper adds root nodes to the queue every 60 seconds.
+                // Looper adds root nodes to the queue every 60 seconds, or less often.
                 let looper = {
                     async move {
                         let mut iteration = 0;
                         loop {
                             trace!("iteration {}", iteration);
-                            let sleep = match this.get_peers_root(is_v4) {
-                                Ok(0) => Duration::from_secs(1),
-                                Ok(n) if n < 8 => REQUERY_INTERVAL / 8 * (n as u32),
-                                Ok(_) => REQUERY_INTERVAL,
+                            let nodes = match this.get_peers_root(is_v4) {
+                                Ok(n) => n,
                                 Err(e) => {
                                     error!("dht: error in get_peers_root(): {e:#}");
                                     return Err::<(), crate::Error>(e);
                                 }
                             };
-                            tokio::time::sleep(sleep).await;
+                            wait_to_requery(nodes, &enough_peers).await;
                             iteration += 1;
                         }
                     }
@@ -1414,12 +1440,14 @@ impl DhtState {
         .boxed()
     }
 
+    /// Looks for peers again every minute, or every 10 minutes while there are `enough_peers`.
     pub fn get_peers(
         self: &Arc<Self>,
         info_hash: Id20,
         announce_port: Option<u16>,
+        enough_peers: EnoughPeers,
     ) -> RequestPeersStream {
-        RequestPeersStream::new(self.clone(), info_hash, announce_port)
+        RequestPeersStream::new(self.clone(), info_hash, announce_port, enough_peers)
     }
 
     pub fn listen_addr(&self) -> SocketAddr {
@@ -1509,6 +1537,16 @@ mod tests {
         .expect("the DHT stopped answering");
         let response = bprotocol::deserialize_message::<ByteBufOwned>(&buf[..len]).unwrap();
         assert!(matches!(response.kind, MessageKind::Response(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_lookups_are_rarer_while_there_are_enough_peers() {
+        for (nodes, enough, secs) in [(8, false, 60), (8, true, 600), (4, true, 30), (0, true, 1)] {
+            let start = tokio::time::Instant::now();
+            let enough_peers: super::EnoughPeers = std::sync::Arc::new(move || enough);
+            super::wait_to_requery(nodes, &enough_peers).await;
+            assert_eq!(start.elapsed().as_secs(), secs);
+        }
     }
 
     // On Windows, an ICMP port unreachable that comes back for an earlier send_to makes the next

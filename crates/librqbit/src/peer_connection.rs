@@ -89,7 +89,7 @@ pub struct PeerConnectionOptions {
     pub keep_alive_interval: Option<Duration>,
 
     /// The most chunk requests to keep outstanding per peer (default 128, and
-    /// never more than the peer's reqq). A newly needed piece, such as the
+    /// never more than the peer's reqq or 5 seconds of what it sends). A newly needed piece, such as the
     /// one at a stream's read position after a seek, is requested only after
     /// those, so a smaller window makes streams react faster to seeks.
     pub max_request_window: Option<usize>,

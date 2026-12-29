@@ -1166,7 +1166,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod datagram_error_tests {
     #[test]
     fn test_icmp_errors_are_datagram_errors_on_unix() {

@@ -75,12 +75,13 @@ async fn test_pause_saves_verified_pieces_to_bitv() -> anyhow::Result<()> {
 
         session.pause(&handle).await?;
 
-        let bitv = std::fs::read(state.join(format!("{:?}.bitv", seed.info_hash)))?;
-        assert_eq!(
-            bitv.first(),
-            Some(&0b1110_0000),
-            "pieces saved in the .bitv"
-        );
+        // another task writes it
+        let file = state.join(format!("{:?}.bitv", seed.info_hash));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read(&file)?.first() != Some(&0b1110_0000) {
+            anyhow::ensure!(Instant::now() < deadline, "pieces not saved in the .bitv");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         Ok(())
     })
     .await
